@@ -570,6 +570,7 @@ pub fn to_html_with_options(
             }
             Event::SoftBreak => body.push('\n'),
             Event::HardBreak => body.push_str("<br />\n"),
+            Event::InlineHtml(raw) if is_safe_br_html(&raw) => body.push_str("<br />"),
             Event::Rule => body.push_str("<hr />\n"),
             Event::TaskListMarker(checked) => {
                 body.push_str(if checked {
@@ -591,6 +592,41 @@ pub fn to_html_with_options(
     }
 
     let mut body = upgrade_callouts(body);
+    let doc_glossary_entries = markverse_ext_knowledge::glossary::parse_glossary_markdown(
+        source,
+        markverse_ext_knowledge::glossary::TermScope::Document,
+    );
+    let ws_glossary_entries = hooks
+        .base_dir
+        .map(|d| {
+            markverse_ext_knowledge::glossary::load_glossary_file(
+                &markverse_ext_knowledge::glossary::workspace_glossary_path(d),
+                markverse_ext_knowledge::glossary::TermScope::Workspace,
+            )
+        })
+        .unwrap_or_default();
+    let global_glossary_entries = markverse_ext_knowledge::config::default_global_glossary_path()
+        .map(|p| {
+            markverse_ext_knowledge::glossary::load_glossary_file(
+                &p,
+                markverse_ext_knowledge::glossary::TermScope::Global,
+            )
+        })
+        .unwrap_or_default();
+    let ext_glossary_index = markverse_ext_knowledge::glossary::GlossaryIndex::build(
+        doc_glossary_entries,
+        ws_glossary_entries,
+        global_glossary_entries,
+    );
+    let ext_auto_highlight = markverse_ext_knowledge::config::default_config_path()
+        .map(|p| markverse_ext_knowledge::config::load_config(&p).auto_highlight_glossary)
+        .unwrap_or(false);
+    let ext_term_css = markverse_ext_knowledge::export_ext::EXPORT_TERM_CSS;
+    body = markverse_ext_knowledge::export_ext::enhance_exported_html(
+        &body,
+        &ext_glossary_index,
+        ext_auto_highlight,
+    );
 
     if !footnote_defs.is_empty() {
         let mut ordered_labels: Vec<String> = Vec::with_capacity(footnote_defs.len());
@@ -1083,6 +1119,7 @@ thead {{ display: table-header-group; }}
   .table-wrap {{ overflow: visible; }}
   table {{ min-width: 0; }}
 }}
+{ext_term_css}
 </style>
 </head>
 <body>
@@ -1162,6 +1199,22 @@ fn has_scheme(normalized: &str) -> bool {
     prefix.contains(':')
 }
 
+fn is_safe_br_html(raw: &str) -> bool {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    let Some(prefix) = inner.get(..2) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("br") {
+        return false;
+    }
+    let rest = inner.get(2..).unwrap_or("").trim();
+    rest.is_empty() || rest == "/"
+}
+
 fn sanitize_link_url(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1171,6 +1224,7 @@ fn sanitize_link_url(raw: &str) -> &str {
     if norm.starts_with("http://")
         || norm.starts_with("https://")
         || norm.starts_with("mailto:")
+        || norm.starts_with("term:")
         || norm.starts_with('#')
         || !has_scheme(&norm)
     {
@@ -1631,6 +1685,23 @@ fn sanitize_mermaid_svg_with_prefix(svg: &str, id_prefix: Option<&str>) -> Strin
 }
 
 /// Lightweight, zero-JS LaTeX-to-MathML converter for offline HTML/PDF vector math rendering.
+fn unescape_math_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && matches!(next, '%' | '&' | '$' | '_' | '#' | '{' | '}')
+        {
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn latex_to_mathml(latex: &str, display: bool) -> String {
     let trimmed = latex.trim();
     let mode = if display { "block" } else { "inline" };
@@ -1827,14 +1898,39 @@ impl<'a> MathMlParser<'a> {
                         } else if c == '}' {
                             depth -= 1;
                             if depth == 0 {
-                                let text = &self.src[raw_start..self.pos - 1];
-                                return format!("<mtext>{}</mtext>", escape_html(text));
+                                let text = unescape_math_text(&self.src[raw_start..self.pos - 1]);
+                                return format!("<mtext>{}</mtext>", escape_html(&text));
                             }
                         }
                     }
-                    format!("<mtext>{}</mtext>", escape_html(&self.src[raw_start..]))
+                    let text = unescape_math_text(&self.src[raw_start..]);
+                    format!("<mtext>{}</mtext>", escape_html(&text))
                 } else {
                     String::new()
+                }
+            }
+            "underbrace" => {
+                let body = self.parse_group();
+                self.skip_ws();
+                let braced = format!("<munder>{body}<mo stretchy=\"true\">&#x23DF;</mo></munder>");
+                if self.peek() == Some('_') {
+                    self.bump();
+                    let note = self.parse_group();
+                    format!("<munder>{braced}{note}</munder>")
+                } else {
+                    braced
+                }
+            }
+            "overbrace" => {
+                let body = self.parse_group();
+                self.skip_ws();
+                let braced = format!("<mover>{body}<mo stretchy=\"true\">&#x23DE;</mo></mover>");
+                if self.peek() == Some('^') {
+                    self.bump();
+                    let note = self.parse_group();
+                    format!("<mover>{braced}{note}</mover>")
+                } else {
+                    braced
                 }
             }
             "mathbf" | "boldsymbol" => {
@@ -2270,5 +2366,35 @@ mod tests {
             !html.contains(r#"id="clip1""#),
             "unscoped clip1 ID must not leak into multi-diagram HTML"
         );
+    }
+
+    #[test]
+    fn export_renders_term_capsules_with_csp_safe_css() {
+        let md = "了解 [GPUI](term:) 与 [ACL](term:防腐层)。\n\n*[GPUI]: Rust GPU 框架\n";
+        let html = to_html("Terms", md, ExportTheme::default());
+        assert!(html.contains(".mv-term {"));
+        assert!(html.contains("class=\"mv-term\" tabindex=\"0\">GPUI"));
+        assert!(html.contains("Rust GPU 框架"));
+        assert!(html.contains("class=\"mv-term\" tabindex=\"0\">ACL"));
+        assert!(html.contains("防腐层"));
+        assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn export_preserves_br_line_breaks_inside_tables() {
+        let md = "| 标的 | 估值 |\n| --- | --- |\n| 安井 | 淡季底 16 倍<br />（旺季 20 倍+） |\n";
+        let html = to_html("Table", md, ExportTheme::default());
+        assert!(html.contains("淡季底 16 倍<br />（旺季 20 倍+）"), "{html}");
+    }
+
+    #[test]
+    fn latex_to_mathml_renders_underbrace_and_unescapes_percent() {
+        let mml = latex_to_mathml(
+            r"\underbrace{V_{\text{10年超额增量}}}_{\text{每年涨20\%}}",
+            true,
+        );
+        assert!(mml.contains("&#x23DF;"), "{mml}");
+        assert!(mml.contains("每年涨20%"), "{mml}");
+        assert!(!mml.contains(r"20\%"), "{mml}");
     }
 }

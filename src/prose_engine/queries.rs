@@ -355,6 +355,65 @@ impl ProseEngine {
         None
     }
 
+    /// Return `(start, end, text, href)` for the contiguous link run covering arbitrary
+    /// document position `pos` (used for pointer hover/click hit-testing without moving selection).
+    pub fn link_info_at(&self, pos: usize) -> Option<(usize, usize, String, String)> {
+        let doc = self.state.doc();
+        let rpos = doc.resolve(pos).ok()?;
+        let parent = rpos.parent();
+        if !parent.inline_content() {
+            return None;
+        }
+        let extract_href = |marks: &[crate::rich_editor::model::Mark]| -> Option<String> {
+            marks
+                .iter()
+                .find(|m| m.ty().name() == "link")
+                .and_then(|m| m.attrs().get("href"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let block_start = rpos.start(rpos.depth);
+        let mut cursor = block_start;
+        let mut active_href: Option<String> = None;
+        let mut run_start: Option<usize> = None;
+        let mut run_end = block_start;
+        let mut run_text = String::new();
+
+        for i in 0..parent.child_count() {
+            let child = parent.child(i);
+            let child_start = cursor;
+            let child_end = cursor + child.node_size();
+            cursor = child_end;
+
+            let href = extract_href(child.marks());
+            if href.is_some() && href == active_href {
+                run_end = child_end;
+                run_text.push_str(&child.text_content());
+            } else {
+                if let (Some(rs), Some(h)) = (run_start.take(), active_href.take())
+                    && pos >= rs
+                    && pos < run_end
+                {
+                    return Some((rs, run_end, run_text, h));
+                }
+                run_text.clear();
+                if let Some(h) = href {
+                    active_href = Some(h);
+                    run_start = Some(child_start);
+                    run_end = child_end;
+                    run_text.push_str(&child.text_content());
+                }
+            }
+        }
+        if let (Some(rs), Some(h)) = (run_start, active_href)
+            && pos >= rs
+            && pos < run_end
+        {
+            return Some((rs, run_end, run_text, h));
+        }
+        None
+    }
+
     /// If `pos` sits inside an Obsidian-style `[[target]]` or `[[target|alias]]`
     /// wikilink token within the current textblock, return the resolved target
     /// (without alias or brackets).

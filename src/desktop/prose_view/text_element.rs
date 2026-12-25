@@ -186,6 +186,7 @@ pub(super) struct StyledSpan {
     pub(super) math_delim: bool,
     pub(super) highlight: bool,
     pub(super) link: bool,
+    pub(super) term: Option<crate::desktop::ext::TermSpanKind>,
     pub(super) color_override: Option<u32>,
     pub(super) bg_override: Option<u32>,
 }
@@ -379,7 +380,7 @@ impl Element for TextBlockElement {
                             }
                         } else if sp.math || sp.link {
                             rgb(p.accent).into()
-                        } else if sp.code {
+                        } else if sp.code || sp.term.is_some() {
                             rgb(p.heading_ink()).into()
                         } else if sp.bold {
                             Hsla {
@@ -422,6 +423,18 @@ impl Element for TextBlockElement {
                             } else {
                                 line_pills.push((line_off..line_off + take, PillKind::Highlight));
                             }
+                        } else if let Some(tk) = sp.term {
+                            let resolved =
+                                tk != crate::desktop::ext::TermSpanKind::ExplicitUnresolved;
+                            let pill = PillKind::Term { resolved };
+                            if let Some((last_r, kind)) = line_pills.last_mut()
+                                && *kind == pill
+                                && last_r.end == line_off
+                            {
+                                last_r.end = line_off + take;
+                            } else {
+                                line_pills.push((line_off..line_off + take, pill));
+                            }
                         } else if sp.code {
                             if let Some((last_r, kind)) = line_pills.last_mut()
                                 && *kind == PillKind::Code
@@ -432,7 +445,9 @@ impl Element for TextBlockElement {
                                 line_pills.push((line_off..line_off + take, PillKind::Code));
                             }
                         }
-                        let underline = if sp.link {
+                        let underline = if sp.term.is_some() {
+                            None
+                        } else if sp.link {
                             Some(UnderlineStyle {
                                 thickness: px(1.),
                                 color: Some(Hsla {
@@ -638,6 +653,19 @@ impl Element for TextBlockElement {
                         },
                         ..rgb(*hex).into()
                     },
+                    PillKind::Term { resolved } => {
+                        if *resolved {
+                            p.accent_soft(if self.dimmed {
+                                0.05
+                            } else if p.dark {
+                                0.18
+                            } else {
+                                0.10
+                            })
+                        } else {
+                            transparent_black()
+                        }
+                    }
                 };
                 let seg_text = &self.text[seg.byte_range.clone()];
                 let left_free = seg_text
@@ -688,7 +716,7 @@ impl Element for TextBlockElement {
                         seg.origin + point(x - pad_l, y + this_vpad),
                         size((right - x + pad_l + pad_r).max(px(6.)), this_pill_h),
                     );
-                    let (border_widths, border_color) = if is_code_pill {
+                    let (corners, border_widths, border_color, border_style) = if is_code_pill {
                         let mut bc: Hsla = rgb(p.edge).into();
                         bc.a = if self.dimmed {
                             0.18
@@ -697,17 +725,46 @@ impl Element for TextBlockElement {
                         } else {
                             0.72
                         };
-                        (Edges::all(px(0.75)), bc)
+                        (
+                            Corners::all(px(4.)),
+                            Edges::all(px(0.75)),
+                            bc,
+                            BorderStyle::Solid,
+                        )
+                    } else if let PillKind::Term { resolved } = kind {
+                        let mut bc: Hsla = rgb(p.accent).into();
+                        bc.a = if self.dimmed {
+                            0.16
+                        } else if *resolved {
+                            if p.dark { 0.42 } else { 0.30 }
+                        } else {
+                            0.48
+                        };
+                        (
+                            Corners::all(px(999.)),
+                            Edges::all(px(1.)),
+                            bc,
+                            if *resolved {
+                                BorderStyle::Solid
+                            } else {
+                                BorderStyle::Dashed
+                            },
+                        )
                     } else {
-                        (Edges::default(), transparent_black())
+                        (
+                            Corners::all(px(4.)),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        )
                     };
                     window.paint_quad(quad(
                         rect,
-                        Corners::all(px(4.)),
+                        corners,
                         bg,
                         border_widths,
                         border_color,
-                        BorderStyle::Solid,
+                        border_style,
                     ));
                 }
             }

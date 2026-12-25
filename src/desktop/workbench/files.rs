@@ -141,10 +141,13 @@ impl Workbench {
                     let replace_blank = s.tabs.len() == 1
                         && s.tabs[0].path.is_none()
                         && !s.tabs[0].dirty(c)
+                        && !s.ext_tab_has_memory_drawers(s.tabs[0].id)
                         && s.tabs[0].writer.read(c).editor.document.source().is_empty();
                     let replace_single = !s.prefs.multi_tab
                         && !s.tabs.is_empty()
-                        && s.tabs.get(s.active).is_some_and(|t| !t.dirty(c));
+                        && s.tabs
+                            .get(s.active)
+                            .is_some_and(|t| !t.dirty(c) && !s.ext_tab_has_memory_drawers(t.id));
                     s.remember(&file.path, c);
                     s.cancel_input(w, c);
                     if replace_blank {
@@ -221,6 +224,7 @@ impl Workbench {
         self.folder = None;
         self.sync_graph_folder(c);
         self.sync_untitled_tab_base_dirs(c);
+        self.ext_sync_active_context(c);
         self.files.clear();
         self.collapsed.clear();
         self.notice = Some(
@@ -307,6 +311,7 @@ impl Workbench {
                         s.folder = Some(path);
                         s.sync_graph_folder(c);
                         s.sync_untitled_tab_base_dirs(c);
+                        s.ext_sync_active_context(c);
                         if reveal {
                             s.sidebar = true;
                             s.outline = false;
@@ -570,6 +575,7 @@ impl Workbench {
                                 false,
                                 c,
                             );
+                            s.ext_on_tab_saved(id, prev_path.as_deref(), &path, c);
                             if let Some(dir) = s.folder.clone() {
                                 let saved_key =
                                     crate::desktop::recent_path_key(&path.to_string_lossy());
@@ -975,6 +981,8 @@ impl Workbench {
             let result = worker.await;
             let _ = this.update_in(c, |s, w, c| match result {
                 Ok(()) => {
+                    // Flush any unsaved drawer edits under the old path before mutating tab paths and migrating sidecars.
+                    let _ = s.ext_flush_drawer_now(c);
                     let old_key = crate::desktop::recent_path_key(&old_path.to_string_lossy());
                     let old_prefix = format!("{}/", old_key.trim_end_matches('/'));
                     let mut renamed_tab_id = None;
@@ -1013,6 +1021,7 @@ impl Workbench {
                         }
                     }
                     s.rename_recent(&old_path, &new_path, c);
+                    s.ext_on_file_renamed(&old_path, &new_path, c);
                     s.rename_recent_folder(&old_path, &new_path, c);
                     s.sync_ai_session_bound_doc_on_save(
                         renamed_tab_id.unwrap_or(usize::MAX),

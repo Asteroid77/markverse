@@ -42,6 +42,8 @@ impl Workbench {
             writer.ai_enabled = self.prefs.ai.enabled;
             writer.ai_speech_enabled = self.prefs.ai.speech_enabled;
             writer.language = self.prefs.language;
+            writer.ext_glossary = self.ext_host.glossary();
+            writer.ext_auto_highlight_glossary = self.ext_host.auto_highlight_glossary();
         });
         let id = self.next_id;
         self.next_id += 1;
@@ -156,6 +158,22 @@ impl Workbench {
                     c.notify();
                     return;
                 }
+                crate::desktop::writer::Changed::HoverTerm(hit) => {
+                    s.ext_on_term_hover(hit.clone(), c);
+                    return;
+                }
+                crate::desktop::writer::Changed::ClickTerm(hit) => {
+                    s.ext_on_term_click(hit.clone(), c);
+                    return;
+                }
+                crate::desktop::writer::Changed::OpenDrawerLink { id, title } => {
+                    s.ext_open_or_create_drawer_by_id(id, title, w, c);
+                    return;
+                }
+                crate::desktop::writer::Changed::CreateTermFromSelection => {
+                    s.ext_open_glossary_modal_for_selection(w, c);
+                    return;
+                }
                 crate::desktop::writer::Changed::Selection => {
                     if s.search_open {
                         s.capture_search_scope(true, c);
@@ -166,6 +184,7 @@ impl Workbench {
                     return;
                 }
                 crate::desktop::writer::Changed::Text => {
+                    s.ext_schedule_doc_glossary_refresh(c);
                     if s.active_writer().is_some_and(|w| !w.read(c).read_only)
                         && s.panel.is_none()
                         && !s.search_open
@@ -198,6 +217,7 @@ impl Workbench {
         });
         self.active = self.tabs.len() - 1;
         self.sync_graph_active_doc(c);
+        self.ext_sync_active_context(c);
         self.tab_scroll.scroll_to_item(self.active);
         self.focus_writer(w, c);
         self.session_changed();
@@ -250,6 +270,7 @@ impl Workbench {
         self.toc_collapsed.clear();
         self.active = index;
         self.sync_graph_active_doc(c);
+        self.ext_sync_active_context(c);
         if let Some(path) = self.tabs.get(index).and_then(|t| t.path.clone()) {
             self.remember(&path, c);
         }
@@ -309,6 +330,9 @@ impl Workbench {
         c.notify();
     }
     pub(in crate::desktop) fn dismiss(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.ext_handle_escape(w, c) {
+            return;
+        }
         if self.recording_shortcut.is_some() {
             self.recording_shortcut = None;
             self.shortcut_conflict = None;
@@ -368,7 +392,7 @@ impl Workbench {
         if self.tabs[index].saving {
             return;
         }
-        if self.tabs[index].dirty(c) {
+        if self.tabs[index].dirty(c) || self.ext_tab_has_memory_drawers(self.tabs[index].id) {
             self.show_panel(
                 Panel::Close {
                     index,
@@ -438,6 +462,9 @@ impl Workbench {
             crate::desktop::hide_to_tray_or_minimize(w, c);
             return false;
         }
+        if self.ext_flush_drawer_now(c).is_err() {
+            return false;
+        }
         if self.tabs.iter().any(|t| t.saving) {
             self.notice = Some(
                 crate::i18n::t(self.prefs.language)
@@ -448,7 +475,11 @@ impl Workbench {
             return false;
         }
         self.quit_after_close = is_quit;
-        if self.tabs.iter().any(|t| t.dirty(c)) {
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.dirty(c) || self.ext_tab_has_memory_drawers(t.id))
+        {
             self.show_panel(Panel::Exit, w, c);
             false
         } else if self.ephemeral || self.journal.is_none() {
@@ -462,8 +493,10 @@ impl Workbench {
         if index >= self.tabs.len() {
             return;
         }
+        let removed_id = self.tabs[index].id;
         self.panel = None;
         self.tabs.remove(index);
+        self.ext_on_tab_closed(removed_id, c);
         self.session_changed();
         if self.tabs.is_empty() {
             self.active = 0;

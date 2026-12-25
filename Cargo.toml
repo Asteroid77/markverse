@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/markverse-rich-editor", "crates/macos-quicklook"]
+members = [".", "crates/markverse-rich-editor", "crates/macos-quicklook", "crates/markverse-ext-knowledge"]
 default-members = ["."]
 
 [package]
@@ -94,6 +94,7 @@ merman-export = { version = "=0.12.5", optional = true, default-features = false
     "native-fonts",
 ] }
 markverse-rich-editor = { path = "crates/markverse-rich-editor" }
+markverse-ext-knowledge = { path = "crates/markverse-ext-knowledge" }
 markverse-win-jumplist = { path = "crates/win-jumplist", optional = true }
 
 [profile.dev]

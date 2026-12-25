@@ -60,7 +60,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
     let bubble_w = if writer.read_only {
         px(if writer.ai_enabled { 216. } else { 144. })
     } else {
-        px(if writer.ai_enabled { 414. } else { 334. })
+        px(if writer.ai_enabled { 444. } else { 364. })
     };
     let bubble_h = px(34.);
     let center_x = first.left() + first.size.width / 2. - viewport.left();
@@ -652,6 +652,13 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                         .compact()
                         .active(link_on)
                         .on_click(cx.listener(|_, _, _, c| c.emit(Changed::Link))),
+                    )
+                    .child(
+                        IconButton::new("bubble-ext-term", "sparkles", "设为术语胶囊", bp)
+                            .compact()
+                            .on_click(
+                                cx.listener(|_, _, _, c| c.emit(Changed::CreateTermFromSelection)),
+                            ),
                     )
                     .when(writer.ai_enabled, |d| {
                         d.child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(bp.edge)))

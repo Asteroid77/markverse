@@ -568,6 +568,7 @@ impl Workbench {
                             active.min(s.tabs.len() - 1)
                         };
                         s.restoring = false;
+                        s.ext_sync_active_context(c);
                         s.session_changed();
                         if !s.ephemeral {
                             super::sync_os_jump_list(&s.recent, s.prefs.language, c);
@@ -917,6 +918,7 @@ impl Workbench {
         c.notify();
     }
     pub(super) fn shutdown_checkpoint(&mut self, c: &mut Context<Self>) -> Task<()> {
+        let _ = self.ext_flush_drawer_now(c);
         let journal = self.journal.clone();
         self.flush_all_prose(c);
         let state = self.session_snapshot(c);

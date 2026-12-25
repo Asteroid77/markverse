@@ -781,6 +781,13 @@ impl<'a> Reader<'a> {
                             .node(&n.image, Some(attrs), Fragment::empty(), marks.to_vec())
                 {
                     out.push(img);
+                } else if is_html_br_tag(&h.value)
+                    && self.has_node(&n.hard_break)
+                    && let Ok(br) =
+                        self.schema
+                            .node(&n.hard_break, None, Fragment::empty(), marks.to_vec())
+                {
+                    out.push(br);
                 } else {
                     self.raw_inline("html", &h.value, marks, out);
                 }
@@ -1478,6 +1485,24 @@ impl Writer<'_> {
     }
 }
 
+fn is_html_br_tag(raw: &str) -> bool {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    let Some(rest) = inner
+        .strip_prefix("br")
+        .or_else(|| inner.strip_prefix("BR"))
+        .or_else(|| inner.strip_prefix("Br"))
+        .or_else(|| inner.strip_prefix("bR"))
+    else {
+        return false;
+    };
+    let rest = rest.trim();
+    rest.is_empty() || rest == "/"
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InlineHtmlMark {
     Underline,
@@ -2023,5 +2048,29 @@ mod tests {
         // Directly verify helper edge cases where byte index 5 falls mid-character.
         assert!(parse_open_span_style("<!--注-->").is_none());
         assert!(parse_open_span_style("<中文标签>").is_none());
+    }
+
+    #[test]
+    fn table_br_tags_parse_to_hard_break_and_round_trip() {
+        let schema = crate::tables::test_util::schema();
+        let f = MarkdownFormat::default();
+        let md = "| 列1 | 列2 |\n| --- | --- |\n| 第一行<br />第二行 | A<br/>B<BR>C |\n";
+        let doc = f.parse(&schema, md).unwrap();
+        let row = doc.child(0).child(1);
+        let cell0_p = row.child(0).child(0);
+        assert_eq!(cell0_p.child(0).text(), Some("第一行"));
+        assert_eq!(cell0_p.child(1).ty().name(), "hardBreak");
+        assert_eq!(cell0_p.child(2).text(), Some("第二行"));
+
+        let cell1_p = row.child(1).child(0);
+        assert_eq!(cell1_p.child(0).text(), Some("A"));
+        assert_eq!(cell1_p.child(1).ty().name(), "hardBreak");
+        assert_eq!(cell1_p.child(2).text(), Some("B"));
+        assert_eq!(cell1_p.child(3).ty().name(), "hardBreak");
+        assert_eq!(cell1_p.child(4).text(), Some("C"));
+
+        let out = f.serialize(&doc).unwrap();
+        assert!(out.contains("第一行<br>第二行"), "{out}");
+        assert!(out.contains("A<br>B<br>C"), "{out}");
     }
 }

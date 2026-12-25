@@ -6,8 +6,9 @@ use super::hooks::{
 };
 use super::images::{parse_frontmatter_entries, render_image_card, render_inline_badge_image};
 use super::inline::{
-    collect_code_spans, collect_inline_spans, detect_callout, is_standalone_math_paragraph,
-    render_inline_math_paragraph, render_math_editor_card, trim_leading_spans,
+    collect_code_spans, collect_inline_spans_with_glossary, detect_callout,
+    is_standalone_math_paragraph, render_inline_math_paragraph, render_math_editor_card,
+    trim_leading_spans,
 };
 use super::layout::{TableDrag, TableDragAxis, TableResize, TableResizeAxis};
 use super::preview::compute_table_col_shares;
@@ -75,7 +76,8 @@ pub(super) fn render_block_node(
             } else {
                 rgb(p.heading_ink()).into()
             };
-            let (mut text, mut runs_spec) = collect_inline_spans(node);
+            let (mut text, mut runs_spec) =
+                collect_inline_spans_with_glossary(node, Some(&writer.ext_glossary), false);
             let mut content_start = node_pos + 1;
             let content_end = content_start + node.content().size();
             if bctx.hide_prefix_bytes > 0
@@ -154,7 +156,11 @@ pub(super) fn render_block_node(
                 } else {
                     writer.line_height_ratio
                 };
-            let (mut text, mut runs_spec) = collect_inline_spans(node);
+            let (mut text, mut runs_spec) = collect_inline_spans_with_glossary(
+                node,
+                Some(&writer.ext_glossary),
+                writer.ext_auto_highlight_glossary,
+            );
             let mut content_start = node_pos + 1;
             let content_end = content_start + node.content().size();
             if bctx.hide_prefix_bytes > 0

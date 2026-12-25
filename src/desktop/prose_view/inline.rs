@@ -18,6 +18,16 @@ use serde_json::Value;
 /// Flatten a ProseMirror textblock node's inline children into plain UTF-8 text
 /// and matching `StyledSpan`s (handling hardBreak as `\n`).
 pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
+    collect_inline_spans_with_glossary(node, None, false)
+}
+
+/// Flatten inline children with optional glossary resolution for explicit `[term](term:...)`
+/// links and optional auto-highlighting of unmarked glossary terms.
+pub(super) fn collect_inline_spans_with_glossary(
+    node: &Node,
+    glossary: Option<&markverse_ext_knowledge::glossary::GlossaryIndex>,
+    auto_highlight: bool,
+) -> (String, Vec<StyledSpan>) {
     let mut text = String::new();
     let mut spans = Vec::new();
     for i in 0..node.child_count() {
@@ -39,9 +49,11 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                 math_delim: false,
                 highlight: false,
                 link: false,
+                term: None,
                 color_override: None,
                 bg_override: None,
             };
+            let mut link_href: Option<&str> = None;
             for mark in child.marks() {
                 match mark.ty().name() {
                     "bold" | "strong" => sp.bold = true,
@@ -50,7 +62,10 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                     "underline" => sp.underline = true,
                     "code" => sp.code = true,
                     "highlight" => sp.highlight = true,
-                    "link" => sp.link = true,
+                    "link" => {
+                        sp.link = true;
+                        link_href = mark.attrs().get("href").and_then(Value::as_str);
+                    }
                     "raw" if mark.attrs().get("kind").and_then(Value::as_str) == Some("math") => {
                         sp.math = true;
                     }
@@ -75,6 +90,21 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                     _ => {}
                 }
             }
+            if let Some(href) = link_href
+                && markverse_ext_knowledge::glossary::parse_term_href(href).is_some()
+            {
+                let empty = markverse_ext_knowledge::glossary::GlossaryIndex::default();
+                let resolved = glossary
+                    .unwrap_or(&empty)
+                    .resolve_explicit(s, href)
+                    .is_some_and(|r| r.definition.is_some());
+                sp.term = Some(if resolved {
+                    crate::desktop::ext::TermSpanKind::ExplicitResolved
+                } else {
+                    crate::desktop::ext::TermSpanKind::ExplicitUnresolved
+                });
+                sp.link = false;
+            }
             if sp.math && s.starts_with('$') && s.ends_with('$') && s.len() >= 3 {
                 let delim_len = if s.starts_with("$$") && s.ends_with("$$") && s.len() >= 5 {
                     2
@@ -92,8 +122,39 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                 spans.push(open);
                 spans.push(body);
                 spans.push(close);
-            } else if !sp.math && !sp.code && !sp.link && s.contains('$') {
+            } else if !sp.math && !sp.code && !sp.link && sp.term.is_none() && s.contains('$') {
                 push_spans_with_inline_math(s, sp, &mut spans);
+            } else if auto_highlight
+                && !sp.math
+                && !sp.code
+                && !sp.link
+                && sp.term.is_none()
+                && let Some(idx) = glossary
+                && !idx.is_empty()
+            {
+                let hits = markverse_ext_knowledge::glossary::find_auto_terms(s, &[], idx);
+                if hits.is_empty() {
+                    spans.push(sp);
+                } else {
+                    let mut cursor = 0usize;
+                    for hit in hits {
+                        if hit.byte_range.start > cursor {
+                            let mut before = sp.clone();
+                            before.len = hit.byte_range.start - cursor;
+                            spans.push(before);
+                        }
+                        let mut matched = sp.clone();
+                        matched.len = hit.byte_range.end - hit.byte_range.start;
+                        matched.term = Some(crate::desktop::ext::TermSpanKind::AutoMatched);
+                        spans.push(matched);
+                        cursor = hit.byte_range.end;
+                    }
+                    if cursor < s.len() {
+                        let mut tail = sp;
+                        tail.len = s.len() - cursor;
+                        spans.push(tail);
+                    }
+                }
             } else {
                 spans.push(sp);
             }
@@ -110,6 +171,7 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                 math_delim: false,
                 highlight: false,
                 link: false,
+                term: None,
                 color_override: None,
                 bg_override: None,
             });
@@ -682,6 +744,7 @@ pub(super) fn collect_code_spans(
             math_delim: false,
             highlight: false,
             link: false,
+            term: None,
             color_override: None,
             bg_override: None,
         }];
@@ -701,6 +764,7 @@ pub(super) fn collect_code_spans(
                 math_delim: false,
                 highlight: false,
                 link: false,
+                term: None,
                 color_override: None,
                 bg_override: None,
             });
@@ -717,6 +781,7 @@ pub(super) fn collect_code_spans(
                 math_delim: false,
                 highlight: false,
                 link: false,
+                term: None,
                 color_override: Some(tok.rgb),
                 bg_override: None,
             });
@@ -735,6 +800,7 @@ pub(super) fn collect_code_spans(
             math_delim: false,
             highlight: false,
             link: false,
+            term: None,
             color_override: None,
             bg_override: None,
         });

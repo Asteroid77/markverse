@@ -97,6 +97,7 @@ impl Workbench {
         if let Some(gv) = &self.graph_view {
             gv.update(c, |g, c| g.set_palette(p, c));
         }
+        self.ext_sync_drawer_palette(c);
         c.notify();
     }
     pub(in crate::desktop) fn sync_writers_preferences(&mut self, c: &mut Context<Self>) {
@@ -138,6 +139,7 @@ impl Workbench {
                 c.notify();
             });
         }
+        self.ext_sync_drawer_writer_prefs(c);
     }
     pub fn set_palette(&mut self, index: usize, w: &mut Window, c: &mut Context<Self>) {
         let families = all_theme_families();

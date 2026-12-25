@@ -4,6 +4,7 @@ mod ai_history;
 pub mod assets;
 mod controls;
 mod docx_export;
+pub mod ext;
 mod graph_view;
 mod highlight;
 mod html_preview;

@@ -27,6 +27,7 @@ pub(in crate::desktop) enum PillKind {
     Highlight,
     Math,
     BgColor(u32),
+    Term { resolved: bool },
 }
 
 #[derive(Clone)]

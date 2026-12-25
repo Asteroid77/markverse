@@ -319,9 +319,47 @@ impl Writer {
                         self.after_prose_edit(window, cx);
                         return;
                     }
+                    if let Some((_, _, label, href)) = self.prose.link_info_at(pos)
+                        && let Some(drawer_id) =
+                            markverse_ext_knowledge::drawer_store::parse_drawer_href(&href)
+                    {
+                        self.dragging = false;
+                        self.drag_anchor = None;
+                        self.prose_overlay_dirty = true;
+                        cx.emit(Changed::OpenDrawerLink {
+                            id: drawer_id,
+                            title: label,
+                        });
+                        self.changed(window, cx);
+                        return;
+                    }
+                    if let Some((resolved, prose_range)) =
+                        crate::desktop::ext::host::resolve_term_at_pos(
+                            &self.prose,
+                            pos,
+                            &self.ext_glossary,
+                            self.ext_auto_highlight_glossary,
+                        )
+                    {
+                        self.dragging = false;
+                        self.drag_anchor = None;
+                        self.prose_overlay_dirty = true;
+                        cx.emit(Changed::ClickTerm(crate::desktop::ext::TermHit {
+                            resolved,
+                            prose_range,
+                            anchor: event.position,
+                        }));
+                        self.changed(window, cx);
+                        return;
+                    }
                     if self.read_only || event.modifiers.control || event.modifiers.platform {
                         let open_target = if let Some(href) = self.prose.active_link_href() {
-                            if href.starts_with("https://") || href.starts_with("http://") {
+                            if markverse_ext_knowledge::glossary::parse_term_href(&href).is_some()
+                                || markverse_ext_knowledge::drawer_store::parse_drawer_href(&href)
+                                    .is_some()
+                            {
+                                None
+                            } else if href.starts_with("https://") || href.starts_with("http://") {
                                 cx.open_url(&href);
                                 None
                             } else if !href.trim().is_empty()
@@ -526,6 +564,45 @@ impl Writer {
             }
             if changed {
                 cx.notify();
+            }
+        }
+        // Term capsule pointer hover detection (throttled to ~22Hz to keep pointer movement cheap).
+        if self.uses_prose_canvas()
+            && self.slash.is_none()
+            && self.prose.preedit().is_none()
+            && self
+                .ext_last_term_probe_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(45))
+        {
+            self.ext_last_term_probe_at = Some(std::time::Instant::now());
+            let viewport = self.scroll.bounds();
+            let hit_term = if viewport.contains(&event.position) {
+                self.prose_layout
+                    .borrow()
+                    .pos_at_with_affinity(event.position)
+                    .and_then(|(pos, _)| {
+                        crate::desktop::ext::host::resolve_term_at_pos(
+                            &self.prose,
+                            pos,
+                            &self.ext_glossary,
+                            self.ext_auto_highlight_glossary,
+                        )
+                    })
+            } else {
+                None
+            };
+            let next_key = hit_term
+                .as_ref()
+                .map(|(r, _)| format!("{}:{:?}", r.term, r.definition));
+            if next_key != self.ext_last_hovered_term {
+                self.ext_last_hovered_term = next_key;
+                cx.emit(Changed::HoverTerm(hit_term.map(
+                    |(resolved, prose_range)| crate::desktop::ext::TermHit {
+                        resolved,
+                        prose_range,
+                        anchor: event.position,
+                    },
+                )));
             }
         }
     }

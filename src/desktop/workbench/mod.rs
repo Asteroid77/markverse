@@ -393,6 +393,7 @@ pub struct Workbench {
     pub(in crate::desktop) ai_chat_busy: bool,
     pub(in crate::desktop) ai_chat_abort: Option<crate::ai::AbortHandle>,
     pub(in crate::desktop) ai_chat_active_turn: Option<u64>,
+    pub(in crate::desktop) ext_host: crate::desktop::ext::ExtHost,
     pub(in crate::desktop) ai_chat_stream_gen: u64,
     pub(in crate::desktop) ai_history: crate::desktop::ai_history::AiHistoryState,
     _subscriptions: Vec<Subscription>,
@@ -1494,6 +1495,7 @@ impl Workbench {
             view_export_submenu: false,
             view_recent_submenu: false,
             pending_failed_image: None,
+            ext_host: crate::desktop::ext::ExtHost::new(preview, window, cx),
             _checkpoint: cx.spawn_in(window, async move |this, c| {
                 loop {
                     c.background_executor()
@@ -1538,6 +1540,7 @@ impl Workbench {
                 super::register_workbench_window(w.window_handle(), c.weak_entity());
                 s.prune_missing_recent(c);
                 s.prune_missing_recent_folders(c);
+                s.ext_reload_from_disk_if_idle(c);
             } else if s.prefs.autosave_on_blur && !s.ephemeral {
                 s.autosave_dirty_tabs(w, c);
             }

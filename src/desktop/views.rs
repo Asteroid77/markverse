@@ -2555,31 +2555,26 @@ impl Workbench {
 
         let sidebar_body: AnyElement = if show_outline_tab {
             let (headings, active_heading) = self.toc_headings(cx);
-            if headings.is_empty() {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(ui - 1.))
-                    .text_color(rgb(p.muted))
-                    .child(sb_t.status_toc_needs_heading)
+            let body_outline = (!headings.is_empty()).then(|| {
+                self.toc_tree_list(&headings, active_heading, p, false, cx)
                     .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px(px(2.))
-                    .pt(px(2.))
-                    .flex()
-                    .flex_col()
-                    .child(self.toc_tree_list(&headings, active_heading, p, false, cx))
-                    .into_any_element()
-            }
+            });
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pt(px(2.))
+                .flex()
+                .flex_col()
+                .child(
+                    crate::desktop::ext::left_panel::render_left_body_and_drawer_sections(
+                        self,
+                        body_outline,
+                        p,
+                        cx,
+                    ),
+                )
+                .into_any_element()
         } else if show_folder_section {
             div()
                 .relative()
@@ -3881,6 +3876,7 @@ impl Render for Workbench {
         let is_preview = writer.as_ref().is_some_and(|w| w.read(cx).read_only);
         let (toc_headings, active_heading) = self.toc_headings(cx);
         let has_headings = !toc_headings.is_empty();
+        let has_left_rail = self.active_tab().is_some();
         let ai_drawer_max_w = (viewport_w - sidebar_w - 520.0).clamp(
             super::ai_drawer::AI_DRAWER_WIDTH_MIN,
             super::ai_drawer::AI_DRAWER_WIDTH_MAX,
@@ -3974,7 +3970,7 @@ impl Render for Workbench {
         let toc_inner_w = self.toc_width.clamp(toc_min_w, toc_max_w);
         let wide_canvas = target_canvas_w >= toc_inner_w + 620.0;
         let wide_toc_open = !self.prefs.toc_in_sidebar
-            && has_headings
+            && has_left_rail
             && !self.focus_mode
             && wide_canvas
             && self.toc_pinned;
@@ -3992,7 +3988,7 @@ impl Render for Workbench {
             .max(0.0)
         };
         let peek_open = !self.prefs.toc_in_sidebar
-            && has_headings
+            && has_left_rail
             && !self.focus_mode
             && !wide_toc_open
             && (self.toc_hover || self.toc_narrow_open);
@@ -4052,10 +4048,14 @@ impl Render for Workbench {
                 self.sidebar_resizing
                     || self.ai_drawer_resizing
                     || self.graph_drawer_resizing
-                    || self.toc_resizing,
+                    || self.toc_resizing
+                    || self.ext_host.is_resizing(),
                 |d| d.cursor_col_resize(),
             )
             .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, w, c| {
+                if s.ext_handle_mouse_move(event, f32::from(w.viewport_size().width), c) {
+                    return;
+                }
                 if s.toc_resizing {
                     if event.pressed_button != Some(MouseButton::Left) {
                         s.finish_toc_resize(c);
@@ -4199,6 +4199,7 @@ impl Render for Workbench {
                     s.finish_sidebar_resize(c);
                     s.finish_toc_resize(c);
                     s.finish_ai_drawer_resize(c);
+                    s.ext_finish_drawer_resize(c);
                 }),
             )
             .on_mouse_up_out(
@@ -4207,6 +4208,7 @@ impl Render for Workbench {
                     s.finish_sidebar_resize(c);
                     s.finish_toc_resize(c);
                     s.finish_ai_drawer_resize(c);
+                    s.ext_finish_drawer_resize(c);
                 }),
             )
             .on_drop::<ExternalPaths>(cx.listener(|s, paths: &ExternalPaths, w, c| {
@@ -4433,7 +4435,7 @@ impl Render for Workbench {
                                     .flex_1()
                                     .min_h_0()
                                     .flex()
-                                    .when(has_headings && toc_dock_w > 0.5, |d| {
+                                    .when(has_left_rail && toc_dock_w > 0.5, |d| {
                                         d.child(
                                             div()
                                                 .id("toc-inline")
@@ -4507,13 +4509,23 @@ impl Render for Workbench {
                                                                     )),
                                                                 ),
                                                         )
-                                                        .child(self.toc_tree_list(
-                                                            &toc_headings,
-                                                            active_heading,
-                                                            p,
-                                                            false,
-                                                            cx,
-                                                        )),
+                                                        .child(
+                                                            crate::desktop::ext::left_panel::render_left_body_and_drawer_sections(
+                                                                self,
+                                                                has_headings.then(|| {
+                                                                    self.toc_tree_list(
+                                                                        &toc_headings,
+                                                                        active_heading,
+                                                                        p,
+                                                                        false,
+                                                                        cx,
+                                                                    )
+                                                                    .into_any_element()
+                                                                }),
+                                                                p,
+                                                                cx,
+                                                            ),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -4579,7 +4591,7 @@ impl Render for Workbench {
                                     })
                                     .when(
                                         !self.prefs.toc_in_sidebar
-                                            && has_headings
+                                            && has_left_rail
                                             && !self.focus_mode
                                             && !wide_toc_open
                                             && toc_dock_w <= 1.0,
@@ -4680,13 +4692,23 @@ impl Render for Workbench {
                                                                         .border_color(rgb(fp.edge))
                                                                         .rounded(px(12.))
                                                                         .shadow_md()
-                                                                        .child(self.toc_tree_list(
-                                                                            &toc_headings,
-                                                                            active_heading,
-                                                                            fp,
-                                                                            true,
-                                                                            cx,
-                                                                        )),
+                                                                        .child(
+                                                                            crate::desktop::ext::left_panel::render_left_body_and_drawer_sections(
+                                                                                self,
+                                                                                has_headings.then(|| {
+                                                                                    self.toc_tree_list(
+                                                                                        &toc_headings,
+                                                                                        active_heading,
+                                                                                        fp,
+                                                                                        true,
+                                                                                        cx,
+                                                                                    )
+                                                                                    .into_any_element()
+                                                                                }),
+                                                                                fp,
+                                                                                cx,
+                                                                            ),
+                                                                        ),
                                                                 ),
                                                         )
                                                     }),
@@ -4696,7 +4718,7 @@ impl Render for Workbench {
                             )
                             .when(self.search_open, |d| d.child(self.search_view(cx)))
                             .when(!self.focus_mode, |d| {
-                                d.child(self.footer(chrome_opacity, wide_canvas, has_headings, cx))
+                                d.child(self.footer(chrome_opacity, wide_canvas, has_left_rail, cx))
                             }),
                                 ),
                         )
@@ -4996,5 +5018,23 @@ impl Render for Workbench {
                 )
             })
             .children(panel)
+            .when_some(
+                crate::desktop::ext::drawer_overlay::render_drawer_overlay(
+                    self, viewport, p, cx,
+                ),
+                |d, overlay| d.child(overlay),
+            )
+            .when_some(
+                crate::desktop::ext::term_popover::render_term_popover(self, viewport, p, cx),
+                |d, pop| d.child(pop),
+            )
+            .when_some(
+                crate::desktop::ext::glossary_modal::render_glossary_modal(self, p, cx),
+                |d, modal| d.child(modal),
+            )
+            .when_some(
+                crate::desktop::ext::drawer_overlay::render_drawer_delete_dialog(self, p, cx),
+                |d, dlg| d.child(dlg),
+            )
     }
 }

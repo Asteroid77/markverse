@@ -108,6 +108,11 @@ pub(super) enum MathNode {
         kind: AccentKind,
         body: Box<MathNode>,
     },
+    Brace {
+        over: bool,
+        body: Box<MathNode>,
+        note: Option<Box<MathNode>>,
+    },
     Matrix {
         kind: MatrixKind,
         rows: Vec<Vec<MathNode>>,
@@ -388,6 +393,20 @@ impl<'a> Parser<'a> {
                 *b_sup = Some(Box::new(s));
             }
             return base;
+        }
+
+        if let MathNode::Brace {
+            over, ref mut note, ..
+        } = base
+        {
+            if !over && let Some(s) = sub.take() {
+                *note = Some(Box::new(s));
+            } else if over && let Some(s) = sup.take() {
+                *note = Some(Box::new(s));
+            }
+            if sup.is_none() && sub.is_none() {
+                return base;
+            }
         }
 
         MathNode::Script {
@@ -672,9 +691,19 @@ impl<'a> Parser<'a> {
                 kind: AccentKind::Ddot,
                 body: Box::new(self.parse_brace_group()),
             },
+            "underbrace" => MathNode::Brace {
+                over: false,
+                body: Box::new(self.parse_brace_group()),
+                note: None,
+            },
+            "overbrace" => MathNode::Brace {
+                over: true,
+                body: Box::new(self.parse_brace_group()),
+                note: None,
+            },
             // Font styles / text
             "text" | "textrm" | "mbox" => {
-                let raw = self.read_raw_brace_text();
+                let raw = unescape_latex_text(&self.read_raw_brace_text());
                 MathNode::Func(raw)
             }
             "mathrm" | "operatorname" => MathNode::Styled {
@@ -1001,6 +1030,23 @@ impl<'a> Parser<'a> {
         }
         MathNode::Matrix { kind, rows }
     }
+}
+
+fn unescape_latex_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && matches!(next, '%' | '&' | '$' | '_' | '#' | '{' | '}')
+        {
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn split_substack_lines(raw: &str) -> Vec<String> {
@@ -1713,6 +1759,121 @@ fn render_node(node: &MathNode, ctx: &MathRenderCtx) -> AnyElement {
                     .into_any_element()
             }
         },
+        MathNode::Brace { over, body, note } => {
+            let note_ctx = ctx.scaled(0.68, false);
+            let mut brace_color = ctx.ink;
+            brace_color.a *= 0.62;
+            let brace_bar = if *over {
+                div()
+                    .w_full()
+                    .min_w(px(28.))
+                    .h(px(7.))
+                    .my(px(2.))
+                    .flex()
+                    .items_end()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(5.))
+                            .border_t_1()
+                            .border_l_1()
+                            .rounded_tl(px(4.))
+                            .border_color(brace_color),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(7.))
+                            .border_b_1()
+                            .border_color(brace_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(5.))
+                            .border_t_1()
+                            .border_r_1()
+                            .rounded_tr(px(4.))
+                            .border_color(brace_color),
+                    )
+            } else {
+                div()
+                    .w_full()
+                    .min_w(px(28.))
+                    .h(px(7.))
+                    .my(px(2.))
+                    .flex()
+                    .items_start()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(5.))
+                            .border_b_1()
+                            .border_l_1()
+                            .rounded_bl(px(4.))
+                            .border_color(brace_color),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(7.))
+                            .border_t_1()
+                            .border_color(brace_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(5.))
+                            .border_b_1()
+                            .border_r_1()
+                            .rounded_br(px(4.))
+                            .border_color(brace_color),
+                    )
+            };
+            let note_el = note.as_deref().map(|n| {
+                let mut note_ink = ctx.ink;
+                note_ink.a *= 0.80;
+                if let MathNode::Func(text) = n {
+                    div()
+                        .max_w(px(280.))
+                        .font_family(ctx.font.clone())
+                        .text_size(px(note_ctx.size))
+                        .line_height(relative(1.38))
+                        .text_color(note_ink)
+                        .text_center()
+                        .child(text.clone())
+                        .into_any_element()
+                } else {
+                    let mut styled_ctx = note_ctx.clone();
+                    styled_ctx.ink = note_ink;
+                    div()
+                        .max_w(px(280.))
+                        .flex()
+                        .justify_center()
+                        .text_center()
+                        .child(render_node(n, &styled_ctx))
+                        .into_any_element()
+                }
+            });
+            let mut col = div()
+                .flex_shrink_0()
+                .mx(px(ctx.size * 0.14))
+                .flex()
+                .flex_col()
+                .items_center();
+            if *over {
+                if let Some(n) = note_el {
+                    col = col.child(n);
+                }
+                col = col.child(brace_bar).child(render_node(body, ctx));
+            } else {
+                col = col.child(render_node(body, ctx)).child(brace_bar);
+                if let Some(n) = note_el {
+                    col = col.child(n);
+                }
+            }
+            col.into_any_element()
+        }
         MathNode::Matrix { kind, rows } => {
             let cell_ctx = ctx.scaled(if ctx.display { 0.92 } else { 0.80 }, false);
             let (left_d, right_d) = match kind {
@@ -1837,6 +1998,9 @@ fn has_unknown_cmd(node: &MathNode) -> bool {
         MathNode::Delimited { body, .. }
         | MathNode::Accent { body, .. }
         | MathNode::Styled { body, .. } => has_unknown_cmd(body),
+        MathNode::Brace { body, note, .. } => {
+            has_unknown_cmd(body) || note.as_deref().is_some_and(has_unknown_cmd)
+        }
         MathNode::Tag { label, .. } => has_unknown_cmd(label),
         MathNode::Matrix { rows, .. } => rows.iter().any(|r| r.iter().any(has_unknown_cmd)),
         _ => false,
@@ -1999,7 +2163,10 @@ fn extract_line_tag(line: &MathNode) -> (MathNode, Option<(MathNode, bool)>) {
 
 fn contains_tall_node(node: &MathNode) -> bool {
     match node {
-        MathNode::Frac { .. } | MathNode::BigOp { .. } | MathNode::Matrix { .. } => true,
+        MathNode::Frac { .. }
+        | MathNode::BigOp { .. }
+        | MathNode::Matrix { .. }
+        | MathNode::Brace { .. } => true,
         MathNode::Row(items) | MathNode::Substack(items) => items.iter().any(contains_tall_node),
         MathNode::Script { base, .. }
         | MathNode::Sqrt { body: base, .. }
@@ -2919,6 +3086,99 @@ fn layout_math_svg_node(node: &MathNode, size: f32, ink_hex: &str) -> MathSvgBox
                 svg,
             }
         }
+        MathNode::Brace { over, body, note } => {
+            let b = layout_math_svg_node(body, size, ink_hex);
+            let n = note
+                .as_deref()
+                .map(|nd| layout_math_svg_node(nd, (size * 0.68).max(9.0), ink_hex));
+            let brace_h = (size * 0.42).max(6.0);
+            let gap = (size * 0.14).max(2.0);
+            let stroke = (size * 0.055).clamp(1.0, 1.8);
+            let nw = n.as_ref().map_or(0.0, |x| x.w);
+            let nh = n.as_ref().map_or(0.0, |x| x.h);
+            let w = b.w.max(nw).max(20.0);
+            let bx = (w - b.w) * 0.5;
+            let brace_w = b.w.max(size * 1.4);
+            let rx0 = (w - brace_w) * 0.5;
+            let rx1 = rx0 + brace_w;
+            let mid = (rx0 + rx1) * 0.5;
+            let rad = (brace_h * 0.48).min(brace_w * 0.2);
+
+            let (by, brace_y, ny, total_h, axis) = if *over {
+                let ny = 0.0;
+                let brace_y = if n.is_some() { nh + gap } else { 0.0 };
+                let by = brace_y + brace_h + gap;
+                (by, brace_y, ny, by + b.h, by + b.axis)
+            } else {
+                let by = 0.0;
+                let brace_y = b.h + gap;
+                let ny = brace_y + brace_h + gap;
+                let total_h = if n.is_some() {
+                    ny + nh
+                } else {
+                    brace_y + brace_h
+                };
+                (by, brace_y, ny, total_h, b.axis)
+            };
+
+            let brace_path = if *over {
+                format!(
+                    "<path d=\"M {rx0:.2} {:.2} Q {rx0:.2} {:.2} {:.2} {:.2} L {:.2} {:.2} Q {mid:.2} {:.2} {mid:.2} {:.2} Q {mid:.2} {:.2} {:.2} {:.2} L {:.2} {:.2} Q {rx1:.2} {:.2} {rx1:.2} {:.2}\" fill=\"none\" stroke=\"{ink_hex}\" stroke-width=\"{stroke:.2}\"/>",
+                    brace_y + brace_h,
+                    brace_y + brace_h * 0.5,
+                    rx0 + rad,
+                    brace_y + brace_h * 0.5,
+                    mid - rad,
+                    brace_y + brace_h * 0.5,
+                    brace_y + brace_h * 0.5,
+                    brace_y,
+                    brace_y + brace_h * 0.5,
+                    mid + rad,
+                    brace_y + brace_h * 0.5,
+                    rx1 - rad,
+                    brace_y + brace_h * 0.5,
+                    brace_y + brace_h * 0.5,
+                    brace_y + brace_h,
+                )
+            } else {
+                format!(
+                    "<path d=\"M {rx0:.2} {:.2} Q {rx0:.2} {:.2} {:.2} {:.2} L {:.2} {:.2} Q {mid:.2} {:.2} {mid:.2} {:.2} Q {mid:.2} {:.2} {:.2} {:.2} L {:.2} {:.2} Q {rx1:.2} {:.2} {rx1:.2} {:.2}\" fill=\"none\" stroke=\"{ink_hex}\" stroke-width=\"{stroke:.2}\"/>",
+                    brace_y,
+                    brace_y + brace_h * 0.5,
+                    rx0 + rad,
+                    brace_y + brace_h * 0.5,
+                    mid - rad,
+                    brace_y + brace_h * 0.5,
+                    brace_y + brace_h * 0.5,
+                    brace_y + brace_h,
+                    brace_y + brace_h * 0.5,
+                    mid + rad,
+                    brace_y + brace_h * 0.5,
+                    rx1 - rad,
+                    brace_y + brace_h * 0.5,
+                    brace_y + brace_h * 0.5,
+                    brace_y,
+                )
+            };
+
+            let mut svg = format!(
+                "<g transform=\"translate({bx:.2},{by:.2})\">{}</g>{brace_path}",
+                b.svg
+            );
+            if let Some(nb) = n {
+                let nx = (w - nb.w) * 0.5;
+                svg.push_str(&format!(
+                    "<g transform=\"translate({nx:.2},{ny:.2})\">{}</g>",
+                    nb.svg
+                ));
+            }
+            MathSvgBox {
+                w,
+                h: total_h,
+                axis,
+                svg,
+            }
+        }
         MathNode::Accent { kind, body } => {
             let b = layout_math_svg_node(body, size, ink_hex);
             let pad = size * 0.22;
@@ -3255,5 +3515,32 @@ mod tests {
 
         let typo = parse_latex_inline(r"$\fraq{1}{2}$");
         assert!(super::has_unknown_cmd(&typo));
+    }
+
+    #[test]
+    fn parses_and_rasterizes_underbrace_with_cjk_text_and_escaped_percent() {
+        let eq = r"$$
+V_{\text{完整}}
+=
+\underbrace{V_{\text{存量永续}}}_{\text{第1块：明天起不再爆发，仅靠现有产能/渠道稳态经营}}
++
+\underbrace{V_{\text{10年超额增量}}}_{\text{第2块：10年预测表，假设连开新厂、份额翻倍、每年涨20\%}}
+$$";
+        let lines = parse_latex_lines(eq);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            !super::has_unknown_cmd(&lines[0]),
+            "underbrace should not produce UnknownCmd: {:?}",
+            lines[0]
+        );
+        let dbg = format!("{:?}", lines[0]);
+        assert!(dbg.contains("Brace"));
+        assert!(
+            dbg.contains("每年涨20%"),
+            "escaped \\% should unescape: {dbg}"
+        );
+        let png = super::rasterize_math_png(eq, crate::desktop::theme::THEME_FAMILIES[0].light)
+            .expect("underbrace formula should rasterize to PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

@@ -147,6 +147,13 @@ pub enum Changed {
     ReadOnlyHint,
     SpeechError(gpui_kit::component::speech::SpeechError),
     TocScroll(usize),
+    HoverTerm(Option<crate::desktop::ext::TermHit>),
+    ClickTerm(crate::desktop::ext::TermHit),
+    OpenDrawerLink {
+        id: String,
+        title: String,
+    },
+    CreateTermFromSelection,
 }
 impl EventEmitter<Changed> for Writer {}
 
@@ -302,6 +309,11 @@ pub struct Writer {
     pub(in crate::desktop) unwrapped_code_blocks: std::collections::HashSet<usize>,
     pub(in crate::desktop) copied_badge: Option<(SharedString, std::time::Instant)>,
     pub(in crate::desktop) highlights: crate::desktop::highlight::Highlights,
+    pub(in crate::desktop) ext_glossary:
+        std::sync::Arc<markverse_ext_knowledge::glossary::GlossaryIndex>,
+    pub(in crate::desktop) ext_auto_highlight_glossary: bool,
+    pub(in crate::desktop) ext_last_hovered_term: Option<String>,
+    pub(in crate::desktop) ext_last_term_probe_at: Option<std::time::Instant>,
     _blink: Task<()>,
 }
 
@@ -445,6 +457,12 @@ impl Writer {
             unwrapped_code_blocks: std::collections::HashSet::new(),
             copied_badge: None,
             highlights: Default::default(),
+            ext_glossary: std::sync::Arc::new(
+                markverse_ext_knowledge::glossary::GlossaryIndex::default(),
+            ),
+            ext_auto_highlight_glossary: false,
+            ext_last_hovered_term: None,
+            ext_last_term_probe_at: None,
             _blink: blink,
         };
         if writer.prose.load_error().is_some() {
@@ -603,6 +621,57 @@ impl Writer {
     pub(in crate::desktop) fn has_unsynced_prose(&self) -> bool {
         self.prose.load_error().is_none()
             && self.prose.committed_revision() != self.synced_prose_revision
+    }
+    /// Current canonical UTF-8 Markdown source (preferring live prose state when unsynced).
+    pub(in crate::desktop) fn source_text(&mut self) -> String {
+        if self.has_unsynced_prose() {
+            self.prose.to_markdown()
+        } else {
+            self.editor.document.source().to_owned()
+        }
+    }
+    /// Lightweight immutable character count for header badges without mutating prose state.
+    pub(in crate::desktop) fn non_whitespace_char_count(&self) -> usize {
+        if self.has_unsynced_prose() {
+            self.prose
+                .doc()
+                .text_content()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+        } else {
+            self.editor
+                .document
+                .source()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+        }
+    }
+    /// Replace full document source in one undoable transaction (used by document-scoped glossary edits).
+    pub(in crate::desktop) fn replace_document_source(
+        &mut self,
+        next: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_prose_to_editor();
+        let cur = self.editor.document.source();
+        if cur == next {
+            return;
+        }
+        let (start, old_end, new_end) = crate::document::changed_span(cur, next);
+        self.editor.cancel_composition();
+        let _ = self
+            .editor
+            .document
+            .replace(start..old_end, &next[start..new_end]);
+        if self.editor.source_mode() {
+            self.editor.reproject();
+        } else {
+            self.replace_prose_from_source();
+        }
+        self.changed(window, cx);
     }
     pub(in crate::desktop) fn flush_prose_to_editor(&mut self) {
         self.prose_sync_task = None;
