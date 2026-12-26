@@ -1106,7 +1106,7 @@ impl Writer<'_> {
             format!(
                 "{} {}",
                 "#".repeat(level as usize),
-                self.inline(node.content())
+                self.inline_with_opts(node.content(), true)
             )
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
@@ -2072,5 +2072,20 @@ mod tests {
         let out = f.serialize(&doc).unwrap();
         assert!(out.contains("第一行<br>第二行"), "{out}");
         assert!(out.contains("A<br>B<br>C"), "{out}");
+    }
+
+    #[test]
+    fn heading_hard_break_serializes_as_br_and_round_trips() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "## 第一行<br>第二行\n").unwrap();
+        let heading = doc.child(0);
+        assert_eq!(heading.ty().name(), "heading");
+        assert_eq!(heading.child(0).text(), Some("第一行"));
+        assert_eq!(heading.child(1).ty().name(), "hardBreak");
+        assert_eq!(heading.child(2).text(), Some("第二行"));
+
+        let out = f.serialize(&doc).unwrap();
+        assert_eq!(out, "## 第一行<br>第二行\n");
     }
 }

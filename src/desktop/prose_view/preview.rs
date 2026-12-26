@@ -95,6 +95,17 @@ pub(in crate::desktop) fn render_markdown_preview_blocks(
     lh_ratio: f32,
     cx: &App,
 ) -> AnyElement {
+    render_markdown_preview_blocks_in_width(doc, p, prose_size, lh_ratio, None, cx)
+}
+
+pub(in crate::desktop) fn render_markdown_preview_blocks_in_width(
+    doc: &Node,
+    p: Palette,
+    prose_size: f32,
+    lh_ratio: f32,
+    max_width_hint: Option<f32>,
+    cx: &App,
+) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
     let mut col = div().w_full().flex().flex_col().gap(px(8.));
     for i in 0..doc.child_count() {
@@ -105,8 +116,36 @@ pub(in crate::desktop) fn render_markdown_preview_blocks(
             lh_ratio,
             &mono,
             0,
+            max_width_hint,
             cx,
         ));
+    }
+    col.into_any_element()
+}
+
+pub(in crate::desktop) fn render_preview_cell_content(
+    cell: &Node,
+    p: Palette,
+    cell_size: f32,
+    is_hdr: bool,
+    mono: &SharedString,
+    cx: &App,
+) -> AnyElement {
+    let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(2.));
+    if cell.child_count() > 0 {
+        for k in 0..cell.child_count() {
+            let child = cell.child(k);
+            let (ctext, cspans) = collect_inline_spans(child);
+            if cspans.iter().any(|sp| sp.math || sp.code) {
+                col = col.child(render_preview_rich_inline_flow(
+                    &ctext, &cspans, p, cell_size, 1.5, mono, cx,
+                ));
+            } else {
+                col = col.child(render_preview_inline_text(child, 0, p, is_hdr));
+            }
+        }
+    } else {
+        col = col.child(cell.text_content());
     }
     col.into_any_element()
 }
@@ -323,6 +362,7 @@ fn render_preview_inline_text(
     StyledText::new(text).with_highlights(highlights)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_preview_node(
     node: &Node,
     p: Palette,
@@ -330,6 +370,7 @@ fn render_preview_node(
     lh_ratio: f32,
     mono: &SharedString,
     skip_prefix_bytes: usize,
+    max_width_hint: Option<f32>,
     cx: &App,
 ) -> AnyElement {
     match node.ty().name() {
@@ -443,12 +484,26 @@ fn render_preview_node(
                         continue;
                     }
                     inner = inner.child(render_preview_node(
-                        child, p, prose_size, lh_ratio, mono, prefix_len, cx,
+                        child,
+                        p,
+                        prose_size,
+                        lh_ratio,
+                        mono,
+                        prefix_len,
+                        max_width_hint,
+                        cx,
                     ));
                     continue;
                 }
                 inner = inner.child(render_preview_node(
-                    child, p, prose_size, lh_ratio, mono, 0, cx,
+                    child,
+                    p,
+                    prose_size,
+                    lh_ratio,
+                    mono,
+                    0,
+                    max_width_hint,
+                    cx,
                 ));
             }
             if let Some((label, color_hex, _)) = callout {
@@ -561,6 +616,7 @@ fn render_preview_node(
                         lh_ratio,
                         mono,
                         0,
+                        max_width_hint,
                         cx,
                     ));
                 }
@@ -577,6 +633,41 @@ fn render_preview_node(
             list.into_any_element()
         }
         "table" => {
+            if let Some(avail_w) = max_width_hint {
+                let row_count = node.child_count();
+                let header_cols = if row_count > 0 {
+                    node.child(0).child_count()
+                } else {
+                    0
+                };
+                let mut irregular = header_cols == 0;
+                for r in 0..row_count {
+                    let row = node.child(r);
+                    if row.child_count() != header_cols {
+                        irregular = true;
+                        break;
+                    }
+                    for c in 0..row.child_count() {
+                        let attrs = row.child(c).attrs();
+                        if attrs.get("colspan").and_then(Value::as_u64).unwrap_or(1) > 1
+                            || attrs.get("rowspan").and_then(Value::as_u64).unwrap_or(1) > 1
+                        {
+                            irregular = true;
+                            break;
+                        }
+                    }
+                }
+                if markverse_ext_knowledge::responsive_table::should_stack_table(
+                    avail_w,
+                    header_cols,
+                    row_count,
+                    irregular,
+                ) {
+                    return crate::desktop::ext::responsive_table::render_stacked_preview_table(
+                        node, avail_w, p, prose_size, mono, cx,
+                    );
+                }
+            }
             let col_shares = compute_table_col_shares(node);
             let mut table = div()
                 .w_full()
@@ -626,23 +717,10 @@ fn render_preview_node(
                         .flex()
                         .flex_col()
                         .gap(px(2.));
-                    if cell.child_count() > 0 {
-                        let cell_size = (prose_size - 1.).max(11.5);
-                        for k in 0..cell.child_count() {
-                            let child = cell.child(k);
-                            let (ctext, cspans) = collect_inline_spans(child);
-                            if cspans.iter().any(|sp| sp.math || sp.code) {
-                                cell_body = cell_body.child(render_preview_rich_inline_flow(
-                                    &ctext, &cspans, p, cell_size, 1.5, mono, cx,
-                                ));
-                            } else {
-                                cell_body = cell_body
-                                    .child(render_preview_inline_text(child, 0, p, is_hdr));
-                            }
-                        }
-                    } else {
-                        cell_body = cell_body.child(cell.text_content());
-                    }
+                    let cell_size = (prose_size - 1.).max(11.5);
+                    cell_body = cell_body.child(render_preview_cell_content(
+                        cell, p, cell_size, is_hdr, mono, cx,
+                    ));
                     row_el = row_el.child(cell_body);
                 }
                 table = table.child(row_el);

@@ -24,16 +24,21 @@ mod text_element;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::desktop) use blocks::{BlockCtx, render_block_node};
 pub(super) use bubble_menu::{
     floating_palette, render_block_drag_ghost, render_prose_bubble_menu, render_prose_link_pill,
     render_table_drag_ghost,
 };
 pub(super) use canvas::render_prose_canvas;
 pub(super) use folding::HeadingFolds;
+pub(in crate::desktop) use hooks::{TableBoundsHook, TableRowBoundsProbe};
 pub(super) use images::{render_image_card, render_inline_badge_image};
 pub(super) use layout::{
     BlockDrag, ProseLayout, TableDrag, TableDragAxis, TableMultiSelect, TableResize,
     TableResizeAxis,
 };
-pub(super) use preview::render_markdown_preview_blocks;
+pub(super) use preview::{
+    render_markdown_preview_blocks, render_markdown_preview_blocks_in_width,
+    render_preview_cell_content,
+};
 pub(super) use slash_overlays::{render_slash_preview_card, render_slash_table_picker};

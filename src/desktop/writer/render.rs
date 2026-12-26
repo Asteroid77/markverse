@@ -349,6 +349,7 @@ impl Render for Writer {
             )
             .on_action(cx.listener(|s, _: &DeleteBlock, w, c| s.delete_active_block(w, c)))
             .on_action(cx.listener(|s, _: &Enter, w, c| s.enter(w, c)))
+            .on_action(cx.listener(|s, _: &ShiftEnter, w, c| s.shift_enter(w, c)))
             .on_action(cx.listener(|s, _: &Tab, w, c| {
                 if s.ghost_ink.as_ref().is_some_and(|g| !g.text.is_empty()) {
                     s.accept_ghost_ink(true, w, c);

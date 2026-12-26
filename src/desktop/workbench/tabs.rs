@@ -44,6 +44,7 @@ impl Workbench {
             writer.language = self.prefs.language;
             writer.ext_glossary = self.ext_host.glossary();
             writer.ext_auto_highlight_glossary = self.ext_host.auto_highlight_glossary();
+            writer.ext_responsive_table_cards = self.ext_host.responsive_table_cards();
         });
         let id = self.next_id;
         self.next_id += 1;

@@ -101,9 +101,9 @@ impl Element for BlockBoundsProbe {
 /// Zero-paint overlay element that records a table's exact visual bounding box
 /// during `prepaint` so clicks in the empty page margin beside a table never
 /// falsely activate the table or its floating toolbar.
-pub(super) struct TableBoundsHook {
-    pub(super) table_pos: usize,
-    pub(super) layout: Rc<RefCell<ProseLayout>>,
+pub(in crate::desktop) struct TableBoundsHook {
+    pub(in crate::desktop) table_pos: usize,
+    pub(in crate::desktop) layout: Rc<RefCell<ProseLayout>>,
 }
 
 impl Element for TableBoundsHook {
@@ -161,10 +161,10 @@ impl Element for TableBoundsHook {
 }
 
 /// Zero-paint probe recording a single table row's visual bounding box for row drag reordering.
-pub(super) struct TableRowBoundsProbe {
-    pub(super) table_pos: usize,
-    pub(super) row_idx: usize,
-    pub(super) layout: Rc<RefCell<ProseLayout>>,
+pub(in crate::desktop) struct TableRowBoundsProbe {
+    pub(in crate::desktop) table_pos: usize,
+    pub(in crate::desktop) row_idx: usize,
+    pub(in crate::desktop) layout: Rc<RefCell<ProseLayout>>,
 }
 
 impl Element for TableRowBoundsProbe {

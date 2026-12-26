@@ -454,7 +454,7 @@ pub(super) fn render_inline_math_paragraph(
                 sp.term,
                 Some(crate::desktop::ext::TermSpanKind::ExplicitUnresolved)
             ) {
-                rgb(if p.dark { 0xfbbf24 } else { 0xb45309 }).into()
+                rgb(p.warning()).into()
             } else if sp.term.is_some() {
                 rgb(p.heading_ink()).into()
             } else {
@@ -531,7 +531,7 @@ pub(super) fn render_inline_math_paragraph(
                         } else {
                             Hsla {
                                 a: if p.dark { 0.15 } else { 0.09 },
-                                ..rgb(if p.dark { 0xf59e0b } else { 0xd97706 }).into()
+                                ..rgb(p.warning()).into()
                             }
                         };
                         let border_c = Hsla {
@@ -540,14 +540,7 @@ pub(super) fn render_inline_math_paragraph(
                             } else {
                                 0.78
                             },
-                            ..rgb(if resolved {
-                                p.accent
-                            } else if p.dark {
-                                0xf59e0b
-                            } else {
-                                0xd97706
-                            })
-                            .into()
+                            ..rgb(if resolved { p.accent } else { p.warning() }).into()
                         };
                         el = el
                             .px(px(2.))

@@ -4,32 +4,27 @@
 //! scopes, insert terms into the active document, and toggle automatic highlighting for
 //! unmarked glossary terms.
 
-use crate::desktop::assets::icon;
+use crate::desktop::controls::IconButton;
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::{
-    ButtonScale, ButtonTone, FeedbackTone, UiButton, UiDialog, UiInlineNotice, UiSwitch,
-    UiTextField,
+    ButtonScale, ButtonTone, FeedbackTone, UiButton, UiDialog, UiInlineNotice, UiSegmented,
+    UiSwitch, UiTextField,
 };
 use crate::desktop::workbench::Workbench;
-use gpui_kit::{
-    component::{
-        Sizable,
-        button::{Button, ButtonVariants},
-    },
-    prelude::*,
-    *,
-};
+use gpui_kit::{prelude::*, *};
 use markverse_ext_knowledge::glossary::TermScope;
 
 pub(in crate::desktop) fn render_glossary_modal(
     wb: &Workbench,
     p: Palette,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
     if !wb.ext_host.glossary_modal_open {
         return None;
     }
 
+    let ui = f32::from(wb.prefs.ui_scale);
     let auto_on = wb.ext_host.config.auto_highlight_glossary;
     let has_workspace = wb.folder.is_some();
     let has_selection = wb.ext_host.glossary_apply_selection.is_some();
@@ -54,48 +49,39 @@ pub(in crate::desktop) fn render_glossary_modal(
         .cloned()
         .collect();
 
-    // Scope selector pills
-    let scopes: Vec<(TermScope, &'static str, bool)> = vec![
-        (TermScope::Inline, "行内自带", true),
-        (TermScope::Document, "本文档", true),
-        (TermScope::Workspace, "工作区库", has_workspace),
-        (TermScope::Global, "全局库", true),
-    ];
-
-    let mut scope_row = div().flex().flex_wrap().items_center().gap(px(6.));
-    for (scope, label, enabled) in scopes {
-        let selected = active_scope == scope;
-        scope_row = scope_row.child(
-            Button::new(("ext-term-scope", scope as usize))
-                .ghost()
-                .cursor_pointer()
-                .h(px(26.))
-                .px(px(10.))
-                .rounded(px(999.))
-                .bg(if selected {
-                    p.accent_soft(if p.dark { 0.24 } else { 0.14 })
-                } else {
-                    rgb(p.rail).into()
-                })
-                .border_1()
-                .border_color(rgb(if selected { p.accent } else { p.edge }))
-                .text_color(rgb(if !enabled {
-                    p.muted
-                } else if selected {
-                    p.accent
-                } else {
-                    p.ink
-                }))
-                .child(div().text_size(px(12.)).child(label))
-                .on_click(cx.listener(move |s, _, _, c| {
-                    if enabled {
-                        s.ext_host.glossary_target_scope = scope;
-                        s.ext_host.glossary_error = None;
-                        c.notify();
-                    }
-                })),
-        );
-    }
+    // Scope selector backed by author's native `UiSegmented` control
+    let scope_options: Vec<(&'static str, TermScope)> = if has_workspace {
+        vec![
+            ("行内自带", TermScope::Inline),
+            ("本文档", TermScope::Document),
+            ("工作区库", TermScope::Workspace),
+            ("全局库", TermScope::Global),
+        ]
+    } else {
+        vec![
+            ("行内自带", TermScope::Inline),
+            ("本文档", TermScope::Document),
+            ("全局库", TermScope::Global),
+        ]
+    };
+    let effective_scope = if !has_workspace && active_scope == TermScope::Workspace {
+        TermScope::Document
+    } else {
+        active_scope
+    };
+    let scope_row = UiSegmented::render(
+        "ext-term-scope",
+        &scope_options,
+        effective_scope,
+        p,
+        |s: &mut Workbench, scope, _, c| {
+            s.ext_host.glossary_target_scope = scope;
+            s.ext_host.glossary_error = None;
+            c.notify();
+        },
+        window,
+        cx,
+    );
 
     let mut list_box = div()
         .id("ext-glossary-entries")
@@ -114,7 +100,7 @@ pub(in crate::desktop) fn render_glossary_modal(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
                 .text_color(rgb(p.muted))
                 .child(if query.is_empty() {
                     "暂无自定义术语，可在上方添加第一条术语解释。"
@@ -166,7 +152,7 @@ pub(in crate::desktop) fn render_glossary_modal(
                                     .gap(px(6.))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.ink))
                                             .child(entry.term.clone()),
@@ -177,14 +163,14 @@ pub(in crate::desktop) fn render_glossary_modal(
                                             .py(px(1.))
                                             .rounded(px(999.))
                                             .bg(p.accent_soft(if p.dark { 0.2 } else { 0.1 }))
-                                            .text_size(px(10.))
+                                            .text_size(px((ui - 3.0).max(10.0)))
                                             .text_color(rgb(p.accent))
                                             .child(entry.scope.label_zh()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px((ui - 1.0).clamp(11.0, 14.0)))
                                     .line_height(relative(1.4))
                                     .text_color(rgb(p.muted))
                                     .child(entry.definition.clone()),
@@ -197,32 +183,26 @@ pub(in crate::desktop) fn render_glossary_modal(
                             .items_center()
                             .gap(px(2.))
                             .child(
-                                Button::new(("ext-term-insert-row", idx))
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .h(px(24.))
-                                    .px(px(6.))
-                                    .rounded(px(5.))
-                                    .text_color(rgb(p.accent))
+                                UiButton::new(("ext-term-insert-row", idx), "插入", p)
+                                    .tone(ButtonTone::Ghost)
+                                    .scale(ButtonScale::Sm)
+                                    .accent(true)
                                     .tooltip("插入术语胶囊到正文光标处")
-                                    .child(div().text_size(px(11.5)).child("插入"))
                                     .on_click(cx.listener(move |s, _, w, c| {
                                         s.ext_insert_term_into_active_doc(&insert_term, w, c);
                                     })),
                             )
                             .child(
-                                Button::new(("ext-term-edit-row", idx))
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .w(px(24.))
-                                    .h(px(24.))
-                                    .p_0()
-                                    .rounded(px(5.))
-                                    .text_color(rgb(p.muted))
-                                    .tooltip("编辑术语")
-                                    .accessibility_label(format!("编辑术语 - {}", edit_term))
-                                    .child(icon("edit").with_size(px(12.)))
-                                    .on_click(cx.listener(move |s, _, w, c| {
+                                IconButton::new(
+                                    ("ext-term-edit-row", idx),
+                                    "edit",
+                                    format!("编辑术语 - {}", edit_term),
+                                    p,
+                                )
+                                .compact()
+                                .quiet()
+                                .on_click(cx.listener(
+                                    move |s, _, w, c| {
                                         s.ext_host.glossary_target_scope = edit_scope;
                                         s.ext_host.glossary_editing_original =
                                             Some((edit_term.clone(), edit_scope));
@@ -233,7 +213,8 @@ pub(in crate::desktop) fn render_glossary_modal(
                                             st.set_value(edit_def.clone(), w, cx)
                                         });
                                         c.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child({
                                 let pending_del = wb
@@ -241,41 +222,31 @@ pub(in crate::desktop) fn render_glossary_modal(
                                     .glossary_delete_confirm
                                     .as_ref()
                                     .is_some_and(|(t, sc)| t == &del_term && *sc == del_scope);
-                                Button::new(("ext-term-del-row", idx))
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .h(px(24.))
-                                    .px(px(if pending_del { 6. } else { 0. }))
-                                    .w(px(if pending_del { 48. } else { 24. }))
-                                    .rounded(px(5.))
-                                    .text_color(rgb(if pending_del { 0xdc2626 } else { p.muted }))
-                                    .tooltip(if pending_del {
-                                        "再次点击确认删除该术语"
-                                    } else {
-                                        "删除术语"
-                                    })
-                                    .accessibility_label(format!("删除术语 - {}", del_term))
-                                    .child(if pending_del {
-                                        div().text_size(px(11.)).child("确认?").into_any_element()
-                                    } else {
-                                        icon("trash").with_size(px(12.)).into_any_element()
-                                    })
-                                    .on_click(cx.listener(move |s, _, w, c| {
-                                        let confirmed = s
-                                            .ext_host
-                                            .glossary_delete_confirm
-                                            .as_ref()
-                                            .is_some_and(|(t, sc)| {
-                                                t == &del_term && *sc == del_scope
-                                            });
-                                        if confirmed {
+                                if pending_del {
+                                    UiButton::new(("ext-term-del-row", idx), "确认?", p)
+                                        .tone(ButtonTone::Danger)
+                                        .scale(ButtonScale::Sm)
+                                        .tooltip("再次点击确认删除该术语")
+                                        .on_click(cx.listener(move |s, _, w, c| {
                                             s.ext_delete_custom_term(&del_term, del_scope, w, c);
-                                        } else {
-                                            s.ext_host.glossary_delete_confirm =
-                                                Some((del_term.clone(), del_scope));
-                                            c.notify();
-                                        }
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    IconButton::new(
+                                        ("ext-term-del-row", idx),
+                                        "trash",
+                                        format!("删除术语 - {}", del_term),
+                                        p,
+                                    )
+                                    .compact()
+                                    .quiet()
+                                    .on_click(cx.listener(move |s, _, _, c| {
+                                        s.ext_host.glossary_delete_confirm =
+                                            Some((del_term.clone(), del_scope));
+                                        c.notify();
                                     }))
+                                    .into_any_element()
+                                }
                             }),
                     ),
             );
@@ -305,14 +276,14 @@ pub(in crate::desktop) fn render_glossary_modal(
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.ink))
                                 .child("自动识别正文中未标记的术语"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px((ui - 1.5).clamp(10.5, 13.5)))
                                 .text_color(rgb(p.muted))
                                 .child("开启后，正文普通文本命中下方术语库时自动渲染为胶囊（跳过代码块与链接）"),
                         ),
@@ -337,7 +308,7 @@ pub(in crate::desktop) fn render_glossary_modal(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px((ui - 1.0).clamp(11.0, 14.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.ink))
                         .child(if has_selection {
@@ -437,7 +408,7 @@ pub(in crate::desktop) fn render_glossary_modal(
     .body_child(body)
     .footer_left(
         div()
-            .text_size(px(11.5))
+            .text_size(px((ui - 1.5).clamp(10.5, 13.5)))
             .text_color(rgb(p.muted))
             .child("优先级：行内自带 > 本文档 > 工作区 .markverse/glossary.md > 全局库"),
     )

@@ -7,18 +7,11 @@
 //! - Direct full WYSIWYG / Source Markdown editing via an embedded native `Writer`
 //! - Controlled confirmation dialog before deleting a drawer
 
-use crate::desktop::assets::icon;
+use crate::desktop::controls::IconButton;
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::{ButtonScale, ButtonTone, DialogTone, UiButton, UiDialog, UiTextField};
 use crate::desktop::workbench::Workbench;
-use gpui_kit::{
-    component::{
-        Sizable,
-        button::{Button, ButtonVariants},
-    },
-    prelude::*,
-    *,
-};
+use gpui_kit::{prelude::*, *};
 
 pub(in crate::desktop) fn render_drawer_overlay(
     wb: &Workbench,
@@ -30,6 +23,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
     let writer = wb.ext_host.drawer_writer.clone()?;
     let vw = f32::from(viewport.width).max(640.0);
     let vh = f32::from(viewport.height).max(320.0);
+    let ui = f32::from(wb.prefs.ui_scale);
     let drawer_w = wb.ext_host.effective_drawer_width(vw);
     let expanded_90 = wb.ext_host.drawer_expanded_90;
     let full_col = wb.ext_host.config.drawer_expanded_full_width;
@@ -74,8 +68,8 @@ pub(in crate::desktop) fn render_drawer_overlay(
                 .absolute()
                 .inset_0()
                 .bg(Hsla {
-                    a: if p.dark { 0.44 } else { 0.22 },
-                    ..rgb(0x000000).into()
+                    a: if p.dark { 0.48 } else { 0.18 },
+                    ..black()
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation()),
         );
@@ -197,7 +191,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .bg(p.accent_soft(if p.dark { 0.2 } else { 0.11 }))
-                                .text_size(px(11.))
+                                .text_size(px((ui - 2.0).max(10.5)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.accent))
                                 .child("抽屉"),
@@ -223,98 +217,73 @@ pub(in crate::desktop) fn render_drawer_overlay(
                         .child(
                             div()
                                 .mr(px(4.))
-                                .text_size(px(11.))
+                                .text_size(px((ui - 2.0).max(10.5)))
                                 .text_color(rgb(p.muted))
                                 .child(format!("{word_count} 字 · {status}")),
                         )
                         .when(expanded_90, |d| {
                             d.child(
-                                Button::new("ext-drawer-col-mode")
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .h(px(26.))
-                                    .px(px(7.))
-                                    .rounded(px(6.))
-                                    .text_color(rgb(if full_col { p.accent } else { p.muted }))
-                                    .tooltip(if full_col {
-                                        "切换为居中舒适阅读宽"
-                                    } else {
-                                        "切换为通栏宽画布"
-                                    })
-                                    .child(div().text_size(px(11.5)).child(if full_col {
-                                        "通栏"
-                                    } else {
-                                        "居中"
-                                    }))
-                                    .on_click(cx.listener(|s, _, _, c| {
+                                UiButton::new(
+                                    "ext-drawer-col-mode",
+                                    if full_col { "通栏" } else { "居中" },
+                                    p,
+                                )
+                                .tone(ButtonTone::Ghost)
+                                .scale(ButtonScale::Sm)
+                                .active(full_col)
+                                .tooltip(if full_col {
+                                    "切换为居中舒适阅读宽"
+                                } else {
+                                    "切换为通栏宽画布"
+                                })
+                                .on_click(cx.listener(
+                                    |s, _, _, c| {
                                         s.ext_toggle_drawer_90_full_width(c);
-                                    })),
+                                    },
+                                )),
                             )
                         })
                         .child(
-                            Button::new("ext-drawer-source-toggle")
-                                .ghost()
-                                .cursor_pointer()
-                                .h(px(26.))
-                                .px(px(7.))
-                                .rounded(px(6.))
-                                .text_color(rgb(if is_source { p.accent } else { p.muted }))
-                                .tooltip(if is_source {
+                            IconButton::new(
+                                "ext-drawer-source-toggle",
+                                "code",
+                                if is_source {
                                     "切换可视化编辑"
                                 } else {
                                     "切换 Markdown 源码"
-                                })
-                                .child(icon("code").with_size(px(13.5)))
-                                .on_click(cx.listener(|s, _, w, c| {
-                                    s.ext_toggle_drawer_source_mode(w, c);
-                                })),
+                                },
+                                p,
+                            )
+                            .compact()
+                            .quiet()
+                            .active(is_source)
+                            .on_click(cx.listener(|s, _, w, c| {
+                                s.ext_toggle_drawer_source_mode(w, c);
+                            })),
                         )
                         .child(
-                            Button::new("ext-drawer-expand-90")
-                                .ghost()
-                                .cursor_pointer()
-                                .h(px(26.))
-                                .px(px(7.))
-                                .rounded(px(6.))
-                                .text_color(rgb(if expanded_90 { p.accent } else { p.ink }))
-                                .tooltip(if expanded_90 {
-                                    "还原为记忆宽度 (Esc)"
-                                } else {
-                                    "展开至 90% 沉浸式编辑"
-                                })
-                                .accessibility_label(if expanded_90 {
-                                    "还原抽屉宽度"
-                                } else {
-                                    "展开抽屉至90%宽度"
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(11.5))
-                                        .child(
-                                            icon(if expanded_90 { "exit-focus" } else { "focus" })
-                                                .with_size(px(13.)),
-                                        )
-                                        .child(if expanded_90 { "还原" } else { "90%" }),
-                                )
-                                .on_click(cx.listener(|s, _, w, c| {
-                                    s.ext_toggle_drawer_90(w, c);
-                                })),
+                            UiButton::new(
+                                "ext-drawer-expand-90",
+                                if expanded_90 { "还原" } else { "90%" },
+                                p,
+                            )
+                            .tone(ButtonTone::Ghost)
+                            .scale(ButtonScale::Sm)
+                            .icon(if expanded_90 { "exit-focus" } else { "focus" })
+                            .active(expanded_90)
+                            .tooltip(if expanded_90 {
+                                "还原为记忆宽度 (Esc)"
+                            } else {
+                                "展开至 90% 沉浸式编辑"
+                            })
+                            .on_click(cx.listener(|s, _, w, c| {
+                                s.ext_toggle_drawer_90(w, c);
+                            })),
                         )
                         .child(
-                            Button::new("ext-drawer-header-delete")
-                                .ghost()
-                                .cursor_pointer()
-                                .w(px(26.))
-                                .h(px(26.))
-                                .p_0()
-                                .rounded(px(6.))
-                                .text_color(rgb(p.muted))
-                                .tooltip("删除此抽屉")
-                                .accessibility_label("删除此抽屉")
-                                .child(icon("trash").with_size(px(13.)))
+                            IconButton::new("ext-drawer-header-delete", "trash", "删除此抽屉", p)
+                                .compact()
+                                .quiet()
                                 .on_click(cx.listener(move |s, _, _, c| {
                                     s.ext_request_delete_drawer(
                                         del_id.clone(),
@@ -324,17 +293,8 @@ pub(in crate::desktop) fn render_drawer_overlay(
                                 })),
                         )
                         .child(
-                            Button::new("ext-drawer-close")
-                                .ghost()
-                                .cursor_pointer()
-                                .w(px(26.))
-                                .h(px(26.))
-                                .p_0()
-                                .rounded(px(6.))
-                                .text_color(rgb(p.ink))
-                                .tooltip("关闭抽屉 (Esc)")
-                                .accessibility_label("关闭抽屉")
-                                .child(icon("close").with_size(px(13.5)))
+                            IconButton::new("ext-drawer-close", "close", "关闭抽屉 (Esc)", p)
+                                .compact()
                                 .on_click(cx.listener(|s, _, w, c| {
                                     s.ext_close_drawer(w, c);
                                 })),
@@ -353,6 +313,48 @@ pub(in crate::desktop) fn render_drawer_overlay(
 
     layer = layer.child(sheet);
     Some(layer.into_any_element())
+}
+
+/// Ephemeral full-window pointer capture shield mounted ONLY while actively dragging
+/// the floating drawer width handle or the left-rail vertical split divider.
+/// Prevents `#ext-drawer-sheet`'s `.occlude()` from swallowing `MouseMove` events
+/// when dragging back rightward over the drawer canvas, with zero idle overhead.
+pub(in crate::desktop) fn render_ext_resize_capture_overlay(
+    wb: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let col_resize = wb.ext_host.is_resizing();
+    let row_resize = wb.ext_host.is_split_resizing();
+    if !col_resize && !row_resize {
+        return None;
+    }
+    Some(
+        div()
+            .id("ext-resize-capture-shield")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .when(col_resize, |d| d.cursor_col_resize())
+            .when(!col_resize && row_resize, |d| d.cursor_row_resize())
+            .on_mouse_move(cx.listener(|s, ev: &MouseMoveEvent, w, c| {
+                c.stop_propagation();
+                s.ext_handle_mouse_move(ev, w.viewport_size(), c);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, c| {
+                    c.stop_propagation();
+                    s.ext_finish_drawer_resize(c);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, _, _, c| {
+                    s.ext_finish_drawer_resize(c);
+                }),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Secondary confirmation modal for deleting a drawer (high-risk destructive action).

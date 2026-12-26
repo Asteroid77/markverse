@@ -1300,3 +1300,60 @@ fn table_select_single_row_and_column_copies_formatted_markdown_and_html() {
         "| 名称 | 数量 | 说明 |\n| :--- | :---: | ---: |\n| *香蕉* | 5 | 普通 |"
     );
 }
+
+#[test]
+fn shift_enter_inserts_hard_break_across_blocks_and_tables() {
+    // 1. Paragraph: stays in the same paragraph (no paragraph split) and serializes as CommonMark `\` + newline.
+    let mut para = ProseEngine::from_markdown("第一行第二行");
+    let split_pos = 1 + "第一行".encode_utf16().count();
+    para.set_text_selection(split_pos, split_pos);
+    assert!(para.handle_key("Shift-Enter"));
+    assert_eq!(para.doc().child_count(), 1);
+    assert_eq!(para.doc().child(0).child(1).ty().name(), "hardBreak");
+    assert_eq!(para.snapshot_markdown().trim(), "第一行\\\n第二行");
+
+    // 2. List item: stays in the same bullet item instead of creating a second bullet.
+    let mut list = ProseEngine::from_markdown("- 项目第一行");
+    let list_end = 3 + "项目第一行".encode_utf16().count();
+    list.set_text_selection(list_end, list_end);
+    assert!(list.handle_key("Shift-Enter"));
+    assert!(list.insert_text("紧跟第二行"));
+    assert_eq!(list.doc().child(0).child_count(), 1);
+    let list_md = list.snapshot_markdown();
+    assert!(list_md.contains("项目第一行\\\n"), "{list_md}");
+    assert!(list_md.contains("紧跟第二行"), "{list_md}");
+
+    // 3. Table cell: inserts an in-cell line break serialized as `<br>` instead of adding a new row.
+    let mut tbl = ProseEngine::from_markdown("| A | B |\n| --- | --- |\n| 上行 | 右格 |");
+    // Find the first body cell's text "上行"
+    let doc = tbl.doc().clone();
+    let table_node = doc.child(0);
+    let body_row_pos = 1 + table_node.child(0).node_size();
+    let cell_para_start = body_row_pos + 1 + 1 + 1;
+    let cell_end = cell_para_start + "上行".encode_utf16().count();
+    tbl.set_text_selection(cell_end, cell_end);
+    assert!(tbl.handle_key("Shift-Enter"));
+    assert!(tbl.insert_text("下行"));
+    assert_eq!(tbl.doc().child(0).child_count(), 2);
+    let tbl_md = tbl.snapshot_markdown();
+    assert!(tbl_md.contains("上行<br>下行"), "{tbl_md}");
+
+    // 4. Heading: serializes `<br>` so ATX heading syntax stays valid on reload.
+    let mut heading = ProseEngine::from_markdown("## 主标题");
+    let h_end = 1 + "主标题".encode_utf16().count();
+    heading.set_text_selection(h_end, h_end);
+    assert!(heading.handle_key("Shift-Enter"));
+    assert!(heading.insert_text("副标题"));
+    assert_eq!(heading.snapshot_markdown().trim(), "## 主标题<br>副标题");
+
+    // 5. Code block: Shift+Enter exits the code block so subsequent text lands in a paragraph below.
+    let mut code = ProseEngine::from_markdown("```rust\nlet x = 1;\n```");
+    let c_end = 1 + "let x = 1;".encode_utf16().count();
+    code.set_text_selection(c_end, c_end);
+    assert!(code.in_code_block());
+    assert!(code.handle_key("Shift-Enter"));
+    assert!(!code.in_code_block());
+    assert!(code.insert_text("after code"));
+    assert_eq!(code.doc().child(1).ty().name(), "paragraph");
+    assert_eq!(code.doc().child(1).text_content(), "after code");
+}

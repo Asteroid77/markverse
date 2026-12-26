@@ -1,19 +1,13 @@
 //! Floating hover / pinned popover explaining a glossary term capsule.
 
-use crate::desktop::assets::icon;
-use crate::desktop::prose_view::render_markdown_preview_blocks;
+use crate::desktop::controls::IconButton;
+use crate::desktop::prose_view::render_markdown_preview_blocks_in_width;
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::dialog::{clamp_popover_above, clamp_popover_origin};
+use crate::desktop::ui::{ButtonScale, ButtonTone, UiButton};
 use crate::desktop::workbench::Workbench;
 use crate::rich_editor::model::Node;
-use gpui_kit::{
-    component::{
-        Sizable,
-        button::{Button, ButtonVariants},
-    },
-    prelude::*,
-    *,
-};
+use gpui_kit::{prelude::*, *};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -56,10 +50,12 @@ pub(in crate::desktop) fn render_term_popover(
     }
 
     let fp = p.floating();
+    let ui = f32::from(wb.prefs.ui_scale);
     let resolved = pop.hit.resolved.clone();
     let prose_range = pop.hit.prose_range.clone();
     let anchor = pop.hit.anchor;
     let vh = f32::from(viewport.height);
+    let effective_w = POPOVER_WIDTH.min((f32::from(viewport.width) - 24.0).max(240.0));
     let place_above = f32::from(anchor.y) > vh * 0.62;
 
     let mut card = div()
@@ -92,7 +88,7 @@ pub(in crate::desktop) fn render_term_popover(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.5))
+                    .text_size(px((ui + 0.5).clamp(13.0, 16.0)))
                     .line_height(relative(1.38))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(fp.heading_ink()))
@@ -108,7 +104,7 @@ pub(in crate::desktop) fn render_term_popover(
                     .bg(fp.accent_soft(if fp.dark { 0.22 } else { 0.10 }))
                     .border_1()
                     .border_color(fp.accent_soft(if fp.dark { 0.36 } else { 0.22 }))
-                    .text_size(px(10.5))
+                    .text_size(px((ui - 2.5).max(10.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(fp.ink))
                     .child(scope_label),
@@ -117,13 +113,21 @@ pub(in crate::desktop) fn render_term_popover(
 
     // Definition body: full Markdown + inline code chips + 2D inline LaTeX math, scrollable within max height
     let has_def = resolved.definition.is_some();
+    let body_font_size = (ui - 0.2).clamp(12.0, 15.0);
     let body_el: AnyElement = if let Some(ref def_md) = resolved.definition {
         let ast = cached_term_markdown_ast(def_md);
-        render_markdown_preview_blocks(&ast, fp, 12.8, 1.60, cx)
+        render_markdown_preview_blocks_in_width(
+            &ast,
+            fp,
+            body_font_size,
+            1.60,
+            Some((effective_w - 28.0).max(200.0)),
+            cx,
+        )
     } else {
         div()
             .w_full()
-            .text_size(px(12.5))
+            .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
             .line_height(relative(1.55))
             .text_color(rgb(fp.muted))
             .child("该术语尚未填写解释，点击下方按钮即可补充自定义定义。")
@@ -167,22 +171,11 @@ pub(in crate::desktop) fn render_term_popover(
     let mut left_btns = div().flex().items_center().gap(px(2.));
     if let Some(def_str) = copy_def {
         left_btns = left_btns.child(
-            Button::new("ext-term-copy")
-                .ghost()
-                .cursor_pointer()
-                .h(px(24.))
-                .px(px(6.))
-                .rounded(px(5.))
-                .text_color(rgb(if copied { fp.accent } else { fp.muted }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(px(11.5))
-                        .child(icon(if copied { "check" } else { "copy" }).with_size(px(11.5)))
-                        .child(if copied { "已复制" } else { "复制" }),
-                )
+            UiButton::new("ext-term-copy", if copied { "已复制" } else { "复制" }, fp)
+                .tone(ButtonTone::Ghost)
+                .scale(ButtonScale::Sm)
+                .icon(if copied { "check" } else { "copy" })
+                .accent(copied)
                 .on_click(cx.listener(move |s, _, _, c| {
                     c.write_to_clipboard(ClipboardItem::new_string(def_str.clone()));
                     if let Some(ref mut p_state) = s.ext_host.term_popover {
@@ -194,54 +187,42 @@ pub(in crate::desktop) fn render_term_popover(
     }
 
     left_btns = left_btns.child(
-        Button::new("ext-term-edit")
-            .ghost()
-            .cursor_pointer()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(px(5.))
-            .text_color(rgb(fp.accent))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(11.5))
-                    .child(icon("edit").with_size(px(11.5)))
-                    .child(if has_def {
-                        "编辑术语"
-                    } else {
-                        "补充解释"
-                    }),
-            )
-            .on_click(cx.listener(move |s, _, w, c| {
-                let range_for_apply =
-                    if edit_scope == markverse_ext_knowledge::glossary::TermScope::Inline {
-                        edit_range.clone()
-                    } else {
-                        None
-                    };
-                s.ext_open_glossary_modal_from(
-                    Some((edit_term.clone(), edit_def.clone(), edit_scope)),
-                    range_for_apply,
-                    from_drawer,
-                    w,
-                    c,
-                );
-            })),
+        UiButton::new(
+            "ext-term-edit",
+            if has_def {
+                "编辑术语"
+            } else {
+                "补充解释"
+            },
+            fp,
+        )
+        .tone(ButtonTone::Ghost)
+        .scale(ButtonScale::Sm)
+        .icon("edit")
+        .accent(true)
+        .on_click(cx.listener(move |s, _, w, c| {
+            let range_for_apply =
+                if edit_scope == markverse_ext_knowledge::glossary::TermScope::Inline {
+                    edit_range.clone()
+                } else {
+                    None
+                };
+            s.ext_open_glossary_modal_from(
+                Some((edit_term.clone(), edit_def.clone(), edit_scope)),
+                range_for_apply,
+                from_drawer,
+                w,
+                c,
+            );
+        })),
     );
 
     if !is_readonly && let Some(range) = prose_range {
         left_btns = left_btns.child(
-            Button::new("ext-term-unlink")
-                .ghost()
-                .cursor_pointer()
-                .h(px(24.))
-                .px(px(6.))
-                .rounded(px(5.))
-                .text_color(rgb(fp.muted))
+            UiButton::new("ext-term-unlink", "去标记", fp)
+                .tone(ButtonTone::Ghost)
+                .scale(ButtonScale::Sm)
                 .tooltip("移除正文中的术语标记（保留文字）")
-                .child(div().text_size(px(11.5)).child("去标记"))
                 .on_click(cx.listener(move |s, _, w, c| {
                     s.ext_unlink_term_hit_from(range.clone(), from_drawer, w, c);
                 })),
@@ -249,17 +230,9 @@ pub(in crate::desktop) fn render_term_popover(
     }
 
     actions = actions.child(left_btns).child(
-        Button::new("ext-term-close")
-            .ghost()
-            .cursor_pointer()
-            .w(px(22.))
-            .h(px(22.))
-            .p_0()
-            .rounded(px(5.))
-            .text_color(rgb(fp.muted))
-            .tooltip("关闭 (Esc)")
-            .accessibility_label("关闭术语卡片")
-            .child(icon("close").with_size(px(11.5)))
+        IconButton::new("ext-term-close", "close", "关闭术语卡片 (Esc)", fp)
+            .compact()
+            .quiet()
             .on_click(cx.listener(|s, _, _, c| {
                 s.ext_clear_term_popover(c);
             })),
@@ -267,7 +240,6 @@ pub(in crate::desktop) fn render_term_popover(
 
     card = card.child(actions);
 
-    let effective_w = POPOVER_WIDTH.min((f32::from(viewport.width) - 24.0).max(240.0));
     let card = card.w(px(effective_w));
     let wrapper = if place_above {
         let (left, bottom_inset, _max_h) = clamp_popover_above(

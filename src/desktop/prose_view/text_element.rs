@@ -386,7 +386,7 @@ impl Element for TextBlockElement {
                             sp.term,
                             Some(crate::desktop::ext::TermSpanKind::ExplicitUnresolved)
                         ) {
-                            rgb(if p.dark { 0xfbbf24 } else { 0xb45309 }).into()
+                            rgb(p.warning()).into()
                         } else if sp.code || sp.term.is_some() {
                             rgb(p.heading_ink()).into()
                         } else if sp.bold {
@@ -678,7 +678,7 @@ impl Element for TextBlockElement {
                                 } else {
                                     0.09
                                 },
-                                ..rgb(if p.dark { 0xf59e0b } else { 0xd97706 }).into()
+                                ..rgb(p.warning()).into()
                             }
                         }
                     }
@@ -752,7 +752,7 @@ impl Element for TextBlockElement {
                         let mut bc: Hsla = if *resolved {
                             rgb(p.accent).into()
                         } else {
-                            rgb(if p.dark { 0xf59e0b } else { 0xd97706 }).into()
+                            rgb(p.warning()).into()
                         };
                         bc.a = if self.dimmed {
                             0.16

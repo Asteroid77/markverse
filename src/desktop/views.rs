@@ -3802,6 +3802,7 @@ impl Render for Workbench {
             None
         };
         let viewport = window.viewport_size();
+        self.ext_host.last_viewport_h = f32::from(viewport.height);
         let viewport_w = f32::from(viewport.width);
         let sidebar_min_w = f32::from(crate::preferences::SIDEBAR_WIDTH_MIN);
         let sidebar_max_w = (viewport_w - 420.0)
@@ -4052,8 +4053,11 @@ impl Render for Workbench {
                     || self.ext_host.is_resizing(),
                 |d| d.cursor_col_resize(),
             )
+            .when(self.ext_host.is_split_resizing(), |d| {
+                d.cursor_row_resize()
+            })
             .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, w, c| {
-                if s.ext_handle_mouse_move(event, f32::from(w.viewport_size().width), c) {
+                if s.ext_handle_mouse_move(event, w.viewport_size(), c) {
                     return;
                 }
                 if s.toc_resizing {
@@ -5025,11 +5029,15 @@ impl Render for Workbench {
                 |d, overlay| d.child(overlay),
             )
             .when_some(
+                crate::desktop::ext::drawer_overlay::render_ext_resize_capture_overlay(self, cx),
+                |d, shield| d.child(shield),
+            )
+            .when_some(
                 crate::desktop::ext::term_popover::render_term_popover(self, viewport, p, cx),
                 |d, pop| d.child(pop),
             )
             .when_some(
-                crate::desktop::ext::glossary_modal::render_glossary_modal(self, p, cx),
+                crate::desktop::ext::glossary_modal::render_glossary_modal(self, p, window, cx),
                 |d, modal| d.child(modal),
             )
             .when_some(

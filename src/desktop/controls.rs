@@ -12,7 +12,7 @@ use gpui_kit::{
 /// Toolbar & chrome icon button backed by GPUI Kit's native ghost [`Button`]
 /// (native hover/active/disabled states, focus ring, and managed tooltip).
 #[derive(IntoElement)]
-pub(super) struct IconButton {
+pub(in crate::desktop) struct IconButton {
     name: String,
     button: Button,
     palette: Palette,

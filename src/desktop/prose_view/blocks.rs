@@ -28,20 +28,20 @@ use gpui_kit::{
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
-pub(super) struct BlockCtx {
-    pub(super) dimmed: bool,
-    pub(super) task_done: bool,
-    pub(super) in_quote: bool,
-    pub(super) in_table: bool,
-    pub(super) in_table_header: bool,
-    pub(super) list_depth: usize,
-    pub(super) active_table_pos: Option<usize>,
-    pub(super) show_empty_placeholder: bool,
-    pub(super) hide_prefix_bytes: usize,
+pub(in crate::desktop) struct BlockCtx {
+    pub(in crate::desktop) dimmed: bool,
+    pub(in crate::desktop) task_done: bool,
+    pub(in crate::desktop) in_quote: bool,
+    pub(in crate::desktop) in_table: bool,
+    pub(in crate::desktop) in_table_header: bool,
+    pub(in crate::desktop) list_depth: usize,
+    pub(in crate::desktop) active_table_pos: Option<usize>,
+    pub(in crate::desktop) show_empty_placeholder: bool,
+    pub(in crate::desktop) hide_prefix_bytes: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_block_node(
+pub(in crate::desktop) fn render_block_node(
     writer: &Writer,
     node: &Node,
     node_pos: usize,
@@ -1245,6 +1245,40 @@ pub(super) fn render_block_node(
                 .hovered_table
                 .filter(|(tpos, _, _)| *tpos == node_pos);
             let surface = floating_palette(p);
+            let auto_stack_w =
+                crate::desktop::ext::responsive_table::auto_stack_width_for_prose_table(
+                    writer,
+                    header_col_count,
+                    row_count,
+                    has_rowspan || has_colspan || !is_regular_grid,
+                );
+            if let Some(avail_col) = auto_stack_w
+                && !writer.ext_table_force_grid.contains(&my_table_id)
+            {
+                let stacked = crate::desktop::ext::responsive_table::render_stacked_prose_table(
+                    writer,
+                    node,
+                    node_pos,
+                    my_table_id,
+                    avail_col,
+                    is_active,
+                    &selected_cells,
+                    bctx,
+                    code_idx,
+                    task_idx,
+                    table_idx,
+                    cx,
+                );
+                return wrap_prose_table_with_toolbar(
+                    stacked,
+                    None,
+                    my_table_id,
+                    is_active,
+                    writer,
+                    surface,
+                    cx,
+                );
+            }
 
             let table_border_color = if is_active || active_drag.is_some() {
                 Hsla {
@@ -1890,109 +1924,25 @@ pub(super) fn render_block_node(
                 rpos += r_sz;
             }
 
-            let make_tbtn = |id: (&'static str, usize),
-                             ic: &'static str,
-                             tip: &'static str,
-                             cmd: &'static str,
-                             danger: bool| {
-                let btn = IconButton::new(id, ic, tip, surface).compact().quiet();
-                let btn = if danger { btn.danger() } else { btn };
-                btn.on_click(cx.listener(move |s, _, w, c| {
-                    if !s.read_only && s.prose.run_command(cmd, Value::Null) {
-                        s.after_prose_edit(w, c);
-                    }
-                    s.focus(w, c);
-                }))
-            };
-
-            div()
-                .relative()
-                .w_full()
-                .my(px(8.))
-                .child(table_box)
-                .when(
-                    is_active
-                        && !writer.read_only
-                        && !writer.dragging
-                        && writer.table_drag.is_none()
-                        && (writer.prose.selection().empty() || writer.suppress_bubble),
-                    |d| {
-                        d.child(
-                            div()
-                                .id(("pm-table-bar", my_table_id))
-                                .role(Role::Toolbar)
-                                .aria_label(crate::i18n::current().table_ops_aria)
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                                .on_scroll(|_, _, c| c.stop_propagation())
-                                .absolute()
-                                .top(px(-42.))
-                                .left_0()
-                                .h(px(32.))
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .gap(px(1.))
-                                .bg(rgb(surface.paper))
-                                .border_1()
-                                .border_color(rgb(surface.edge))
-                                .rounded(px(8.))
-                                .shadow_md()
-                                .child(make_tbtn(
-                                    ("pm-row-up", my_table_id),
-                                    "row-above",
-                                    crate::i18n::current().table_row_above,
-                                    "addRowBefore",
-                                    false,
-                                ))
-                                .child(make_tbtn(
-                                    ("pm-row-dn", my_table_id),
-                                    "row-below",
-                                    crate::i18n::current().table_row_below,
-                                    "addRowAfter",
-                                    false,
-                                ))
-                                .child(make_tbtn(
-                                    ("pm-row-rm", my_table_id),
-                                    "row-delete",
-                                    crate::i18n::current().table_row_delete,
-                                    "deleteRow",
-                                    true,
-                                ))
-                                .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(surface.edge)))
-                                .child(make_tbtn(
-                                    ("pm-col-l", my_table_id),
-                                    "col-before",
-                                    crate::i18n::current().table_col_left,
-                                    "addColumnBefore",
-                                    false,
-                                ))
-                                .child(make_tbtn(
-                                    ("pm-col-r", my_table_id),
-                                    "col-after",
-                                    crate::i18n::current().table_col_right,
-                                    "addColumnAfter",
-                                    false,
-                                ))
-                                .child(make_tbtn(
-                                    ("pm-col-rm", my_table_id),
-                                    "col-delete",
-                                    crate::i18n::current().table_col_delete,
-                                    "deleteColumn",
-                                    true,
-                                ))
-                                .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(surface.edge)))
-                                .child(make_tbtn(
-                                    ("pm-tbl-del", my_table_id),
-                                    "trash",
-                                    crate::i18n::current().table_delete,
-                                    "deleteTable",
-                                    true,
-                                )),
-                        )
-                    },
+            let grid_banner = auto_stack_w.map(|_| {
+                crate::desktop::ext::responsive_table::render_grid_return_to_card_bar(
+                    my_table_id,
+                    header_col_count,
+                    row_count.saturating_sub(1),
+                    prose_size,
+                    p,
+                    cx,
                 )
-                .into_any_element()
+            });
+            wrap_prose_table_with_toolbar(
+                table_box.into_any_element(),
+                grid_banner,
+                my_table_id,
+                is_active,
+                writer,
+                surface,
+                cx,
+            )
         }
         "horizontalRule" => {
             let selected = writer.prose.is_block_selected(node_pos);
@@ -2033,4 +1983,119 @@ pub(super) fn render_block_node(
             box_div.into_any_element()
         }
     }
+}
+
+fn wrap_prose_table_with_toolbar(
+    table_visual: AnyElement,
+    top_banner: Option<AnyElement>,
+    my_table_id: usize,
+    is_active: bool,
+    writer: &Writer,
+    surface: crate::desktop::theme::Palette,
+    cx: &mut Context<Writer>,
+) -> AnyElement {
+    let make_tbtn = |id: (&'static str, usize),
+                     ic: &'static str,
+                     tip: &'static str,
+                     cmd: &'static str,
+                     danger: bool| {
+        let btn = IconButton::new(id, ic, tip, surface).compact().quiet();
+        let btn = if danger { btn.danger() } else { btn };
+        btn.on_click(cx.listener(move |s, _, w, c| {
+            if !s.read_only && s.prose.run_command(cmd, Value::Null) {
+                s.after_prose_edit(w, c);
+            }
+            s.focus(w, c);
+        }))
+    };
+
+    div()
+        .relative()
+        .w_full()
+        .my(px(8.))
+        .children(top_banner)
+        .child(table_visual)
+        .when(
+            is_active
+                && !writer.read_only
+                && !writer.dragging
+                && writer.table_drag.is_none()
+                && (writer.prose.selection().empty() || writer.suppress_bubble),
+            |d| {
+                d.child(
+                    div()
+                        .id(("pm-table-bar", my_table_id))
+                        .role(Role::Toolbar)
+                        .aria_label(crate::i18n::current().table_ops_aria)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                        .on_scroll(|_, _, c| c.stop_propagation())
+                        .absolute()
+                        .top(px(-42.))
+                        .left_0()
+                        .h(px(32.))
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .bg(rgb(surface.paper))
+                        .border_1()
+                        .border_color(rgb(surface.edge))
+                        .rounded(px(8.))
+                        .shadow_md()
+                        .child(make_tbtn(
+                            ("pm-row-up", my_table_id),
+                            "row-above",
+                            crate::i18n::current().table_row_above,
+                            "addRowBefore",
+                            false,
+                        ))
+                        .child(make_tbtn(
+                            ("pm-row-dn", my_table_id),
+                            "row-below",
+                            crate::i18n::current().table_row_below,
+                            "addRowAfter",
+                            false,
+                        ))
+                        .child(make_tbtn(
+                            ("pm-row-rm", my_table_id),
+                            "row-delete",
+                            crate::i18n::current().table_row_delete,
+                            "deleteRow",
+                            true,
+                        ))
+                        .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(surface.edge)))
+                        .child(make_tbtn(
+                            ("pm-col-l", my_table_id),
+                            "col-before",
+                            crate::i18n::current().table_col_left,
+                            "addColumnBefore",
+                            false,
+                        ))
+                        .child(make_tbtn(
+                            ("pm-col-r", my_table_id),
+                            "col-after",
+                            crate::i18n::current().table_col_right,
+                            "addColumnAfter",
+                            false,
+                        ))
+                        .child(make_tbtn(
+                            ("pm-col-rm", my_table_id),
+                            "col-delete",
+                            crate::i18n::current().table_col_delete,
+                            "deleteColumn",
+                            true,
+                        ))
+                        .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(surface.edge)))
+                        .child(make_tbtn(
+                            ("pm-tbl-del", my_table_id),
+                            "trash",
+                            crate::i18n::current().table_delete,
+                            "deleteTable",
+                            true,
+                        )),
+                )
+            },
+        )
+        .into_any_element()
 }

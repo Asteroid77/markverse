@@ -861,6 +861,31 @@ impl Writer {
         let _ = self.editor.enter();
         self.changed(window, cx);
     }
+    pub(super) fn shift_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if self.selected_image.is_some()
+            || self.table_picker
+            || self.slash.is_some()
+            || matches!(
+                self.inline_ai.as_ref().map(|s| &s.phase),
+                Some(crate::ai::InlineAiPhase::Reviewing)
+            )
+        {
+            self.enter(window, cx);
+            return;
+        }
+        if self.is_prose_mode() {
+            if self.prose.handle_key("Shift-Enter") {
+                self.after_prose_edit(window, cx);
+            }
+            return;
+        }
+        self.caret_placed = true;
+        let _ = self.editor.enter();
+        self.changed(window, cx);
+    }
 }
 
 /// GPUI on macOS returns a single TIFF entry when no preferred representation is available.

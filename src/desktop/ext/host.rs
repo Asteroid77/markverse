@@ -10,8 +10,9 @@ use gpui_kit::{
 };
 use markverse_ext_knowledge::{
     config::{
-        DRAWER_WIDTH_DEFAULT, DRAWER_WIDTH_MAX, DRAWER_WIDTH_MIN, ExtConfig, default_config_path,
-        default_global_glossary_path, load_config, save_config,
+        DRAWER_WIDTH_DEFAULT, DRAWER_WIDTH_MAX, DRAWER_WIDTH_MIN, ExtConfig,
+        LEFT_DRAWER_HEIGHT_DEFAULT, LEFT_DRAWER_HEIGHT_MAX, LEFT_DRAWER_HEIGHT_MIN,
+        default_config_path, default_global_glossary_path, load_config, save_config,
     },
     drawer_store::{
         DrawerMeta, create_drawer, create_drawer_with_id, delete_drawer, generate_drawer_id,
@@ -75,6 +76,10 @@ pub(crate) struct ExtHost {
     pub(super) drawer_resizing: bool,
     pub(super) drawer_resize_hover: bool,
     pub(super) drawer_resize_anchor: Option<(f32, f32)>,
+    pub(super) left_split_resizing: bool,
+    pub(super) left_split_hover: bool,
+    pub(super) left_split_anchor: Option<(f32, f32)>,
+    pub(crate) last_viewport_h: f32,
     pub(super) drawer_dirty: bool,
     pub(super) drawer_last_saved_rev: u64,
     pub(super) drawer_save_gen: u64,
@@ -156,6 +161,10 @@ impl ExtHost {
             drawer_resizing: false,
             drawer_resize_hover: false,
             drawer_resize_anchor: None,
+            left_split_resizing: false,
+            left_split_hover: false,
+            left_split_anchor: None,
+            last_viewport_h: 760.0,
             drawer_dirty: false,
             drawer_last_saved_rev: 0,
             drawer_save_gen: 0,
@@ -190,12 +199,39 @@ impl ExtHost {
         self.drawer_resizing
     }
 
+    pub(crate) fn is_split_resizing(&self) -> bool {
+        self.left_split_resizing
+    }
+
+    pub(crate) fn max_left_drawer_height(&self, viewport_h: f32) -> f32 {
+        let avail_rail_h = (viewport_h - 120.0).max(200.0);
+        (avail_rail_h * 0.65).clamp(LEFT_DRAWER_HEIGHT_MIN, LEFT_DRAWER_HEIGHT_MAX)
+    }
+
+    pub(crate) fn effective_left_drawer_height(&self, is_empty: bool) -> f32 {
+        let max_h = self.max_left_drawer_height(self.last_viewport_h);
+        if is_empty {
+            self.config
+                .left_drawer_section_height
+                .min(132.0)
+                .clamp(LEFT_DRAWER_HEIGHT_MIN, max_h)
+        } else {
+            self.config
+                .left_drawer_section_height
+                .clamp(LEFT_DRAWER_HEIGHT_MIN, max_h)
+        }
+    }
+
     pub(crate) fn glossary(&self) -> Arc<GlossaryIndex> {
         Arc::clone(&self.glossary)
     }
 
     pub(crate) fn auto_highlight_glossary(&self) -> bool {
         self.config.auto_highlight_glossary
+    }
+
+    pub(crate) fn responsive_table_cards(&self) -> bool {
+        self.config.responsive_table_cards
     }
 
     fn persist_config(&self) {
@@ -509,6 +545,10 @@ impl Workbench {
         };
         let idx = Arc::clone(&self.ext_host.glossary);
         let auto = self.ext_host.config.auto_highlight_glossary;
+        let responsive_tables = self.ext_host.config.responsive_table_cards;
+        let est_drawer_w = self
+            .ext_host
+            .effective_drawer_width(self.last_viewport_w.max(640.0));
         dw.update(cx, |writer, c| {
             writer.palette = p;
             writer.prose_size = self.prose;
@@ -532,6 +572,8 @@ impl Workbench {
             writer.load_remote_images = load_remote_images;
             writer.ext_glossary = idx;
             writer.ext_auto_highlight_glossary = auto;
+            writer.ext_responsive_table_cards = responsive_tables;
+            writer.ext_container_width_hint = Some(est_drawer_w);
             c.notify();
         });
     }
@@ -1024,35 +1066,93 @@ impl Workbench {
     pub(in crate::desktop) fn ext_handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        viewport_w: f32,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.ext_host.drawer_resizing {
-            return false;
-        }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.ext_finish_drawer_resize(cx);
+        if self.ext_host.drawer_resizing {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.ext_finish_drawer_resize(cx);
+                return true;
+            }
+            if let Some((start_x, start_w)) = self.ext_host.drawer_resize_anchor {
+                let viewport_w = f32::from(viewport.width);
+                let max_w = (viewport_w * 0.78).clamp(DRAWER_WIDTH_MIN, DRAWER_WIDTH_MAX);
+                let next = (start_w + (start_x - f32::from(event.position.x)))
+                    .clamp(DRAWER_WIDTH_MIN, max_w);
+                if (next - self.ext_host.config.drawer_width).abs() >= 0.5 {
+                    self.ext_host.config.drawer_width = next;
+                    self.ext_host.drawer_expanded_90 = false;
+                    if let Some(ref dw) = self.ext_host.drawer_writer {
+                        dw.update(cx, |wr, c| {
+                            wr.ext_container_width_hint = Some(next);
+                            c.notify();
+                        });
+                    }
+                    cx.notify();
+                }
+            }
             return true;
         }
-        if let Some((start_x, start_w)) = self.ext_host.drawer_resize_anchor {
-            let max_w = (viewport_w * 0.78).clamp(DRAWER_WIDTH_MIN, DRAWER_WIDTH_MAX);
-            let next =
-                (start_w + (start_x - f32::from(event.position.x))).clamp(DRAWER_WIDTH_MIN, max_w);
-            if (next - self.ext_host.config.drawer_width).abs() >= 0.5 {
-                self.ext_host.config.drawer_width = next;
-                self.ext_host.drawer_expanded_90 = false;
-                cx.notify();
+        if self.ext_host.left_split_resizing {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.ext_finish_drawer_resize(cx);
+                return true;
             }
+            if let Some((start_y, start_h)) = self.ext_host.left_split_anchor {
+                let vh = f32::from(viewport.height);
+                self.ext_host.last_viewport_h = vh;
+                let max_h = self.ext_host.max_left_drawer_height(vh);
+                let next = (start_h + (start_y - f32::from(event.position.y)))
+                    .clamp(LEFT_DRAWER_HEIGHT_MIN, max_h)
+                    .round();
+                if (next - self.ext_host.config.left_drawer_section_height).abs() >= 0.5 {
+                    self.ext_host.config.left_drawer_section_height = next;
+                    cx.notify();
+                }
+            }
+            return true;
         }
-        true
+        false
     }
 
     pub(in crate::desktop) fn ext_finish_drawer_resize(&mut self, cx: &mut Context<Self>) {
-        if !self.ext_host.drawer_resizing {
+        let mut changed = false;
+        if self.ext_host.drawer_resizing {
+            self.ext_host.drawer_resizing = false;
+            self.ext_host.drawer_resize_anchor = None;
+            changed = true;
+        }
+        if self.ext_host.left_split_resizing {
+            self.ext_host.left_split_resizing = false;
+            self.ext_host.left_split_anchor = None;
+            changed = true;
+        }
+        if !changed {
             return;
         }
-        self.ext_host.drawer_resizing = false;
-        self.ext_host.drawer_resize_anchor = None;
+        self.ext_host.persist_config();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn ext_reset_left_drawer_section_height(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_host.left_split_resizing = false;
+        self.ext_host.left_split_anchor = None;
+        self.ext_host.config.left_drawer_section_height = LEFT_DRAWER_HEIGHT_DEFAULT;
+        self.ext_host.persist_config();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn ext_toggle_left_drawer_section_collapsed(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_host.left_split_resizing = false;
+        self.ext_host.left_split_anchor = None;
+        self.ext_host.config.left_drawer_section_collapsed =
+            !self.ext_host.config.left_drawer_section_collapsed;
         self.ext_host.persist_config();
         cx.notify();
     }

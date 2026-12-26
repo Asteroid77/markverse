@@ -7,3 +7,4 @@ pub mod config;
 pub mod drawer_store;
 pub mod export_ext;
 pub mod glossary;
+pub mod responsive_table;

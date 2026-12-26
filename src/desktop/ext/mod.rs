@@ -8,6 +8,7 @@ pub(crate) mod drawer_overlay;
 pub(crate) mod glossary_modal;
 pub(crate) mod host;
 pub(crate) mod left_panel;
+pub(crate) mod responsive_table;
 pub(crate) mod term_popover;
 
 pub(crate) use host::ExtHost;
