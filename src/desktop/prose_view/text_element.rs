@@ -362,6 +362,8 @@ impl Element for TextBlockElement {
                         };
                         if sp.bold {
                             r_font.weight = FontWeight::BOLD;
+                        } else if sp.term.is_some() && !sp.code && !sp.math {
+                            r_font.weight = FontWeight::MEDIUM;
                         }
                         if sp.italic {
                             r_font.style = FontStyle::Italic;
@@ -380,6 +382,11 @@ impl Element for TextBlockElement {
                             }
                         } else if sp.math || sp.link {
                             rgb(p.accent).into()
+                        } else if matches!(
+                            sp.term,
+                            Some(crate::desktop::ext::TermSpanKind::ExplicitUnresolved)
+                        ) {
+                            rgb(if p.dark { 0xfbbf24 } else { 0xb45309 }).into()
                         } else if sp.code || sp.term.is_some() {
                             rgb(p.heading_ink()).into()
                         } else if sp.bold {
@@ -656,14 +663,23 @@ impl Element for TextBlockElement {
                     PillKind::Term { resolved } => {
                         if *resolved {
                             p.accent_soft(if self.dimmed {
-                                0.05
+                                0.04
                             } else if p.dark {
-                                0.18
+                                0.14
                             } else {
-                                0.10
+                                0.075
                             })
                         } else {
-                            transparent_black()
+                            Hsla {
+                                a: if self.dimmed {
+                                    0.04
+                                } else if p.dark {
+                                    0.15
+                                } else {
+                                    0.09
+                                },
+                                ..rgb(if p.dark { 0xf59e0b } else { 0xd97706 }).into()
+                            }
                         }
                     }
                 };
@@ -696,19 +712,20 @@ impl Element for TextBlockElement {
                         continue;
                     }
                     let is_code_pill = matches!(kind, PillKind::Code);
-                    let this_pill_h = if is_code_pill {
+                    let is_term_pill = matches!(kind, PillKind::Term { .. });
+                    let this_pill_h = if is_code_pill || is_term_pill {
                         (self.font_size * 1.24).min(self.line_height - px(2.))
                     } else {
                         pill_h
                     };
                     let this_vpad = (self.line_height - this_pill_h) / 2.;
                     let pad_l = if line_idx == start_line && !left_free {
-                        px(0.5)
+                        if is_term_pill { px(1.0) } else { px(0.5) }
                     } else {
                         px(2.5)
                     };
                     let pad_r = if line_idx == end_line && !right_free {
-                        px(0.5)
+                        if is_term_pill { px(1.0) } else { px(0.5) }
                     } else {
                         px(2.5)
                     };
@@ -732,23 +749,33 @@ impl Element for TextBlockElement {
                             BorderStyle::Solid,
                         )
                     } else if let PillKind::Term { resolved } = kind {
-                        let mut bc: Hsla = rgb(p.accent).into();
+                        let mut bc: Hsla = if *resolved {
+                            rgb(p.accent).into()
+                        } else {
+                            rgb(if p.dark { 0xf59e0b } else { 0xd97706 }).into()
+                        };
                         bc.a = if self.dimmed {
                             0.16
                         } else if *resolved {
-                            if p.dark { 0.42 } else { 0.30 }
+                            if p.dark { 0.68 } else { 0.56 }
                         } else {
-                            0.48
+                            0.78
                         };
                         (
-                            Corners::all(px(999.)),
-                            Edges::all(px(1.)),
-                            bc,
-                            if *resolved {
-                                BorderStyle::Solid
-                            } else {
-                                BorderStyle::Dashed
+                            Corners {
+                                top_left: px(4.),
+                                top_right: px(4.),
+                                bottom_left: px(0.),
+                                bottom_right: px(0.),
                             },
+                            Edges {
+                                top: px(0.),
+                                right: px(0.),
+                                bottom: px(1.5),
+                                left: px(0.),
+                            },
+                            bc,
+                            BorderStyle::Dashed,
                         )
                     } else {
                         (

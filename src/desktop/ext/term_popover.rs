@@ -1,9 +1,11 @@
 //! Floating hover / pinned popover explaining a glossary term capsule.
 
 use crate::desktop::assets::icon;
+use crate::desktop::prose_view::render_markdown_preview_blocks;
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::dialog::{clamp_popover_above, clamp_popover_origin};
 use crate::desktop::workbench::Workbench;
+use crate::rich_editor::model::Node;
 use gpui_kit::{
     component::{
         Sizable,
@@ -12,8 +14,35 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
-const POPOVER_WIDTH: f32 = 320.0;
+const POPOVER_WIDTH: f32 = 368.0;
+const POPOVER_BODY_MAX_H: f32 = 260.0;
+
+fn cached_term_markdown_ast(source: &str) -> Node {
+    thread_local! {
+        static TERM_MD_CACHE: RefCell<Option<(u64, usize, Node)>> = const { RefCell::new(None) };
+    }
+    let mut h = DefaultHasher::new();
+    source.hash(&mut h);
+    let key = (h.finish(), source.len());
+    TERM_MD_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((kh, kl, node)) = cache.as_ref()
+            && *kh == key.0
+            && *kl == key.1
+        {
+            return node.clone();
+        }
+        let parsed = crate::prose_engine::ProseEngine::from_markdown(source)
+            .doc()
+            .clone();
+        *cache = Some((key.0, key.1, parsed.clone()));
+        parsed
+    })
+}
 
 pub(in crate::desktop) fn render_term_popover(
     wb: &Workbench,
@@ -51,50 +80,64 @@ pub(in crate::desktop) fn render_term_popover(
             s.ext_set_term_popover_hover(*hovered, c);
         }));
 
-    // Header: Term name + scope badge + pin indicator
+    // Header: Term name + scope badge
     let scope_label = resolved.scope.label_zh();
     card = card.child(
         div()
             .flex()
-            .items_center()
+            .items_start()
             .justify_between()
             .gap(px(8.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
                     .text_size(px(13.5))
+                    .line_height(relative(1.38))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(fp.ink))
+                    .text_color(rgb(fp.heading_ink()))
                     .child(resolved.term.clone()),
             )
             .child(
                 div()
                     .flex_shrink_0()
+                    .mt(px(1.))
                     .px(px(6.))
-                    .py(px(2.))
+                    .py(px(1.5))
                     .rounded(px(999.))
-                    .bg(fp.accent_soft(if fp.dark { 0.22 } else { 0.11 }))
+                    .bg(fp.accent_soft(if fp.dark { 0.22 } else { 0.10 }))
+                    .border_1()
+                    .border_color(fp.accent_soft(if fp.dark { 0.36 } else { 0.22 }))
                     .text_size(px(10.5))
-                    .text_color(rgb(fp.accent))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fp.ink))
                     .child(scope_label),
             ),
     );
 
-    // Definition body
-    let body_text = resolved
-        .definition
-        .clone()
-        .unwrap_or_else(|| "该术语尚未填写解释，点击下方按钮即可补充自定义定义。".to_owned());
+    // Definition body: full Markdown + inline code chips + 2D inline LaTeX math, scrollable within max height
     let has_def = resolved.definition.is_some();
-    card = card.child(
+    let body_el: AnyElement = if let Some(ref def_md) = resolved.definition {
+        let ast = cached_term_markdown_ast(def_md);
+        render_markdown_preview_blocks(&ast, fp, 12.8, 1.60, cx)
+    } else {
         div()
             .w_full()
             .text_size(px(12.5))
             .line_height(relative(1.55))
-            .text_color(rgb(if has_def { fp.ink } else { fp.muted }))
-            .child(body_text),
+            .text_color(rgb(fp.muted))
+            .child("该术语尚未填写解释，点击下方按钮即可补充自定义定义。")
+            .into_any_element()
+    };
+    let available_body_h = (vh * 0.42).clamp(120.0, POPOVER_BODY_MAX_H);
+    card = card.child(
+        div()
+            .id("ext-term-popover-body")
+            .w_full()
+            .max_h(px(available_body_h))
+            .overflow_y_scroll()
+            .pr(px(2.))
+            .child(body_el),
     );
 
     // Compact action footer
@@ -224,18 +267,20 @@ pub(in crate::desktop) fn render_term_popover(
 
     card = card.child(actions);
 
+    let effective_w = POPOVER_WIDTH.min((f32::from(viewport.width) - 24.0).max(240.0));
+    let card = card.w(px(effective_w));
     let wrapper = if place_above {
         let (left, bottom_inset, _max_h) = clamp_popover_above(
-            point(anchor.x - px(POPOVER_WIDTH / 2.0), anchor.y - px(10.)),
-            POPOVER_WIDTH,
+            point(anchor.x - px(effective_w / 2.0), anchor.y - px(10.)),
+            effective_w,
             viewport,
         );
         div().absolute().left(left).bottom(bottom_inset).child(card)
     } else {
         let origin = clamp_popover_origin(
-            point(anchor.x - px(POPOVER_WIDTH / 2.0), anchor.y + px(14.)),
-            POPOVER_WIDTH,
-            180.0,
+            point(anchor.x - px(effective_w / 2.0), anchor.y + px(14.)),
+            effective_w,
+            240.0,
             viewport,
         );
         div().absolute().left(origin.x).top(origin.y).child(card)

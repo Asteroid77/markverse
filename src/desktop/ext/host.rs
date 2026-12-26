@@ -80,6 +80,7 @@ pub(crate) struct ExtHost {
     pub(super) drawer_save_gen: u64,
     pub(super) drawer_status_text: Option<SharedString>,
     pub(super) drawer_delete_confirm: Option<(String, String)>,
+    pub(super) drawer_last_outside_closed: Option<(String, std::time::Instant)>,
     pub(super) drawer_list_scroll: ScrollHandle,
     pub(super) drawer_focus: FocusHandle,
 
@@ -160,6 +161,7 @@ impl ExtHost {
             drawer_save_gen: 0,
             drawer_status_text: None,
             drawer_delete_confirm: None,
+            drawer_last_outside_closed: None,
             drawer_list_scroll: ScrollHandle::new(),
             drawer_focus: cx.focus_handle(),
             glossary,
@@ -671,6 +673,13 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ext_host.drawer_last_outside_closed = None;
+        if self.ext_host.open_drawer_id.as_deref() == Some(drawer_id)
+            && let Some(ref dw) = self.ext_host.drawer_writer
+        {
+            dw.update(cx, |wr, c| wr.focus(w, c));
+            return;
+        }
         if self.ext_flush_drawer_now(cx).is_err() {
             return;
         }
@@ -762,12 +771,60 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Handle clicking a row in the left-rail "抽屉区": if the click targeted the
+    /// drawer that was just auto-dismissed in the capture phase of this same click,
+    /// treat it as a clean toggle-close without reloading the file from disk.
+    pub(in crate::desktop) fn ext_toggle_or_open_drawer_from_list(
+        &mut self,
+        drawer_id: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((closed_id, closed_at)) = self.ext_host.drawer_last_outside_closed.take()
+            && closed_id == drawer_id
+            && closed_at.elapsed() < std::time::Duration::from_millis(80)
+        {
+            return;
+        }
+        self.ext_open_drawer(drawer_id, w, cx);
+    }
+
     pub(in crate::desktop) fn ext_close_drawer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ext_close_drawer_internal(true, false, w, cx);
+    }
+
+    /// Close the open drawer when the user clicks outside `#ext-drawer-sheet`.
+    /// When `restore_main_focus` is false (normal non-modal width), we leave focus
+    /// untouched so the bubble phase of the outside click can focus whatever the user clicked.
+    pub(in crate::desktop) fn ext_close_drawer_on_outside_click(
+        &mut self,
+        restore_main_focus: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_close_drawer_internal(restore_main_focus, true, w, cx);
+    }
+
+    fn ext_close_drawer_internal(
+        &mut self,
+        restore_main_focus: bool,
+        record_outside_close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ext_host.open_drawer_id.is_none() {
+            return;
+        }
         if self.ext_flush_drawer_now(cx).is_err() {
             return;
         }
+        let prev_id = self.ext_host.open_drawer_id.take();
+        self.ext_host.drawer_last_outside_closed = if record_outside_close {
+            prev_id.map(|id| (id, std::time::Instant::now()))
+        } else {
+            None
+        };
         self.ext_clear_term_popover(cx);
-        self.ext_host.open_drawer_id = None;
         self.ext_host.drawer_writer = None;
         self.ext_host._drawer_writer_sub = None;
         self.ext_host.drawer_expanded_90 = false;
@@ -775,7 +832,9 @@ impl Workbench {
         self.ext_host.drawer_resizing = false;
         self.ext_host.drawer_resize_anchor = None;
         self.ext_host.drawer_delete_confirm = None;
-        self.focus_writer(w, cx);
+        if restore_main_focus {
+            self.focus_writer(w, cx);
+        }
         cx.notify();
     }
 

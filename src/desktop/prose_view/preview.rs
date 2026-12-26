@@ -1,6 +1,8 @@
 //! Detached read-only Markdown AST preview renderer and table column share estimator.
 
-use super::inline::{collect_inline_spans, detect_callout, trim_leading_spans};
+use super::inline::{
+    collect_inline_spans, detect_callout, split_wrappable_prose, trim_leading_spans,
+};
 use crate::desktop::assets::icon;
 use crate::desktop::theme::Palette;
 use crate::rich_editor::model::Node;
@@ -103,7 +105,137 @@ pub(in crate::desktop) fn render_markdown_preview_blocks(
             lh_ratio,
             &mono,
             0,
+            cx,
         ));
+    }
+    col.into_any_element()
+}
+
+/// Render a paragraph containing inline `$...$` LaTeX math or inline `` `code` `` chips
+/// as a smoothly wrapping native flow (true 2D LaTeX + monospace rounded code chips).
+fn render_preview_rich_inline_flow(
+    text: &str,
+    spans: &[super::text_element::StyledSpan],
+    p: Palette,
+    prose_size: f32,
+    lh_ratio: f32,
+    mono: &SharedString,
+    cx: &App,
+) -> AnyElement {
+    let mut lines: Vec<Vec<AnyElement>> = vec![Vec::new()];
+    let mut off = 0usize;
+    let mut i = 0usize;
+    let base_ink: Hsla = rgb(p.prose_ink()).into();
+
+    while i < spans.len() {
+        let sp = &spans[i];
+        if sp.math {
+            let math_start = off;
+            while i < spans.len() && spans[i].math {
+                off = (off + spans[i].len).min(text.len());
+                i += 1;
+            }
+            let raw_math = &text[math_start..off];
+            let ink = sp.color_override.map(|c| rgb(c).into()).unwrap_or(base_ink);
+            if let Some(cur) = lines.last_mut() {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(raw_math, &mut h);
+                std::hash::Hash::hash(&math_start, &mut h);
+                let scroll_id = std::hash::Hasher::finish(&h) as usize;
+                cur.push(crate::desktop::math_preview::render_inline_math(
+                    scroll_id, raw_math, prose_size, ink, cx,
+                ));
+            }
+            continue;
+        }
+
+        let end = (off + sp.len).min(text.len());
+        let slice = &text[off..end];
+        off = end;
+        i += 1;
+
+        for (li, part) in slice.split('\n').enumerate() {
+            if li > 0 {
+                lines.push(Vec::new());
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let fg: Hsla = if let Some(c) = sp.color_override {
+                rgb(c).into()
+            } else if sp.link {
+                rgb(p.accent).into()
+            } else if sp.bold || sp.code {
+                rgb(p.heading_ink()).into()
+            } else {
+                base_ink
+            };
+
+            if sp.code {
+                // Keep short inline code chips atomic; allow very long code spans to wrap safely
+                let mut code_border: Hsla = rgb(p.edge).into();
+                code_border.a = if p.dark { 0.55 } else { 0.72 };
+                let is_short = part.chars().count() <= 24;
+                if let Some(cur) = lines.last_mut() {
+                    cur.push(
+                        div()
+                            .when(is_short, |d| d.flex_shrink_0())
+                            .when(!is_short, |d| d.min_w_0())
+                            .max_w_full()
+                            .mx(px(1.5))
+                            .px(px(5.))
+                            .py(px(0.5))
+                            .rounded(px(4.))
+                            .bg(p.code_bg(false))
+                            .border_1()
+                            .border_color(code_border)
+                            .font_family(mono.clone())
+                            .text_size(px((prose_size * 0.88).max(11.)))
+                            .line_height(relative(1.42))
+                            .text_color(fg)
+                            .child(part.to_owned())
+                            .into_any_element(),
+                    );
+                }
+                continue;
+            }
+
+            for tok in split_wrappable_prose(part) {
+                let mut el = div()
+                    .flex_shrink_0()
+                    .text_size(px(prose_size))
+                    .line_height(relative(lh_ratio))
+                    .text_color(fg)
+                    .when(sp.bold, |d| d.font_weight(FontWeight::BOLD))
+                    .when(sp.italic, |d| d.italic())
+                    .when(sp.underline || sp.link, |d| d.underline())
+                    .when(sp.strike, |d| d.line_through());
+                if sp.highlight {
+                    el = el.px(px(2.)).rounded(px(3.)).bg(p.highlight_bg(false));
+                } else if let Some(bg) = sp.bg_override {
+                    el = el.px(px(2.)).rounded(px(3.)).bg(Hsla {
+                        a: if p.dark { 0.42 } else { 0.72 },
+                        ..rgb(bg).into()
+                    });
+                }
+                if let Some(cur) = lines.last_mut() {
+                    cur.push(el.child(tok.to_owned()).into_any_element());
+                }
+            }
+        }
+    }
+
+    let mut col = div().w_full().flex().flex_col().gap(px(2.));
+    for line in lines {
+        col = col.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .children(line),
+        );
     }
     col.into_any_element()
 }
@@ -198,6 +330,7 @@ fn render_preview_node(
     lh_ratio: f32,
     mono: &SharedString,
     skip_prefix_bytes: usize,
+    cx: &App,
 ) -> AnyElement {
     match node.ty().name() {
         "heading" => {
@@ -310,11 +443,13 @@ fn render_preview_node(
                         continue;
                     }
                     inner = inner.child(render_preview_node(
-                        child, p, prose_size, lh_ratio, mono, prefix_len,
+                        child, p, prose_size, lh_ratio, mono, prefix_len, cx,
                     ));
                     continue;
                 }
-                inner = inner.child(render_preview_node(child, p, prose_size, lh_ratio, mono, 0));
+                inner = inner.child(render_preview_node(
+                    child, p, prose_size, lh_ratio, mono, 0, cx,
+                ));
             }
             if let Some((label, color_hex, _)) = callout {
                 div()
@@ -426,6 +561,7 @@ fn render_preview_node(
                         lh_ratio,
                         mono,
                         0,
+                        cx,
                     ));
                 }
                 list = list.child(
@@ -491,13 +627,18 @@ fn render_preview_node(
                         .flex_col()
                         .gap(px(2.));
                     if cell.child_count() > 0 {
+                        let cell_size = (prose_size - 1.).max(11.5);
                         for k in 0..cell.child_count() {
-                            cell_body = cell_body.child(render_preview_inline_text(
-                                cell.child(k),
-                                0,
-                                p,
-                                is_hdr,
-                            ));
+                            let child = cell.child(k);
+                            let (ctext, cspans) = collect_inline_spans(child);
+                            if cspans.iter().any(|sp| sp.math || sp.code) {
+                                cell_body = cell_body.child(render_preview_rich_inline_flow(
+                                    &ctext, &cspans, p, cell_size, 1.5, mono, cx,
+                                ));
+                            } else {
+                                cell_body = cell_body
+                                    .child(render_preview_inline_text(child, 0, p, is_hdr));
+                            }
                         }
                     } else {
                         cell_body = cell_body.child(cell.text_content());
@@ -508,23 +649,47 @@ fn render_preview_node(
             }
             table.into_any_element()
         }
+        "rawBlock"
+            if node
+                .attrs()
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k == "math") =>
+        {
+            let raw = node.text_content();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&raw, &mut h);
+            let id = std::hash::Hasher::finish(&h) as usize;
+            crate::desktop::math_preview::render_math_block_detached(id, &raw, prose_size, p, cx)
+        }
         "horizontalRule" => div()
             .w_full()
             .h(px(1.))
             .my(px(6.))
             .bg(rgb(p.edge))
             .into_any_element(),
-        _ => div()
-            .w_full()
-            .text_size(px(prose_size))
-            .line_height(relative(lh_ratio))
-            .text_color(rgb(p.prose_ink()))
-            .child(render_preview_inline_text(
-                node,
-                skip_prefix_bytes,
-                p,
-                false,
-            ))
-            .into_any_element(),
+        _ => {
+            let (mut text, mut spans) = collect_inline_spans(node);
+            if skip_prefix_bytes > 0 {
+                trim_leading_spans(&mut text, &mut spans, skip_prefix_bytes);
+            }
+            let needs_rich_flow = spans.iter().any(|sp| sp.math || sp.code);
+            if needs_rich_flow {
+                render_preview_rich_inline_flow(&text, &spans, p, prose_size, lh_ratio, mono, cx)
+            } else {
+                div()
+                    .w_full()
+                    .text_size(px(prose_size))
+                    .line_height(relative(lh_ratio))
+                    .text_color(rgb(p.prose_ink()))
+                    .child(render_preview_inline_text(
+                        node,
+                        skip_prefix_bytes,
+                        p,
+                        false,
+                    ))
+                    .into_any_element()
+            }
+        }
     }
 }

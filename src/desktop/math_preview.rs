@@ -2680,6 +2680,89 @@ pub(super) fn render_inline_math(
         .into_any_element()
 }
 
+/// Render a standalone display math block (`$$ ... $$`) inside detached read-only
+/// previews (such as glossary term popovers or AI chat bubbles) without needing a `Writer`.
+pub(super) fn render_math_block_detached(
+    id: usize,
+    raw: &str,
+    font_size: f32,
+    p: Palette,
+    cx: &App,
+) -> AnyElement {
+    let lines = cached_latex_lines(raw);
+    let mono = cx.theme().mono_font_family.clone();
+    let mut box_el = div()
+        .id(("detached-math-block", id))
+        .w_full()
+        .max_w_full()
+        .overflow_x_scroll()
+        .my(px(4.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(rgb(p.rail))
+        .border_1()
+        .border_color(Hsla {
+            a: 0.65,
+            ..rgb(p.edge).into()
+        })
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.));
+
+    if lines.is_empty() || lines.iter().any(has_unknown_cmd) {
+        box_el = box_el.child(
+            div()
+                .w_full()
+                .font_family(mono)
+                .text_size(px((font_size * 0.90).max(11.5)))
+                .text_color(rgb(p.prose_ink()))
+                .child(strip_math_fences(raw).to_owned()),
+        );
+        return box_el.into_any_element();
+    }
+
+    let ctx = MathRenderCtx {
+        font: super::theme::default_math_font(cx),
+        mono,
+        ink: rgb(p.prose_ink()).into(),
+        size: (font_size * 1.04).clamp(12.5, 22.0),
+        display: true,
+        force_style: None,
+    };
+
+    for line in lines.iter() {
+        let (expr, tag) = extract_line_tag(line);
+        let mut row = div()
+            .min_w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .mx_auto()
+                    .child(render_node(&expr, &ctx)),
+            );
+        if let Some((tag_label, starred)) = tag {
+            let tag_ctx = MathRenderCtx {
+                ink: rgb(p.muted).into(),
+                ..ctx.clone()
+            };
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .child(render_tag_el(&tag_label, starred, &tag_ctx)),
+            );
+        }
+        box_el = box_el.child(row);
+    }
+
+    box_el.into_any_element()
+}
+
 /// Pure-Rust 2D SVG layout box for rasterizing display LaTeX formulas into crisp HiDPI PNGs.
 struct MathSvgBox {
     w: f32,

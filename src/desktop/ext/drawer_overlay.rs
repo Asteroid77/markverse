@@ -29,6 +29,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
     let drawer_id = wb.ext_host.open_drawer_id.clone()?;
     let writer = wb.ext_host.drawer_writer.clone()?;
     let vw = f32::from(viewport.width).max(640.0);
+    let vh = f32::from(viewport.height).max(320.0);
     let drawer_w = wb.ext_host.effective_drawer_width(vw);
     let expanded_90 = wb.ext_host.drawer_expanded_90;
     let full_col = wb.ext_host.config.drawer_expanded_full_width;
@@ -47,8 +48,12 @@ pub(in crate::desktop) fn render_drawer_overlay(
         .map(|d| d.title.clone())
         .unwrap_or_else(|| "未命名抽屉".to_owned());
 
-    let top_inset = if wb.focus_mode { px(0.) } else { px(38.) };
-    let bottom_inset = if wb.focus_mode { px(0.) } else { px(26.) };
+    let top_y = if wb.focus_mode { 0.0_f32 } else { 38.0_f32 };
+    let bottom_y = if wb.focus_mode { 0.0_f32 } else { 26.0_f32 };
+    let top_inset = px(top_y);
+    let bottom_inset = px(bottom_y);
+    let sheet_left_x = vw - drawer_w;
+    let sheet_bottom_y = (vh - bottom_y).max(top_y);
     let header_bg = p.rail;
 
     let mut layer = div()
@@ -61,6 +66,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
 
     // Soft backdrop scrim only in 90% immersive mode; in normal width leave the main
     // document unobstructed so the user can scroll & reference it side-by-side.
+    // Clicking the scrim closes the drawer cleanly without clicking through to the editor.
     if expanded_90 {
         layer = layer.child(
             div()
@@ -71,15 +77,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
                     a: if p.dark { 0.44 } else { 0.22 },
                     ..rgb(0x000000).into()
                 })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, c| {
-                        c.stop_propagation();
-                        s.ext_host.drawer_expanded_90 = false;
-                        s.ext_sync_drawer_writer_prefs(c);
-                        c.notify();
-                    }),
-                ),
+                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation()),
         );
     }
 
@@ -110,6 +108,36 @@ pub(in crate::desktop) fn render_drawer_overlay(
         .flex()
         .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+        // Zero-overhead outside-click dismissal: GPUI invokes this capture-phase listener
+        // strictly on MouseDown (never on mouse move / scroll / idle) and only while the
+        // drawer element is mounted.
+        .on_mouse_down_out(cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+            if ev.button != MouseButton::Left {
+                return;
+            }
+            if s.ext_host.drawer_resizing
+                || s.ext_host.drawer_delete_confirm.is_some()
+                || s.ext_host.glossary_modal_open
+                || s.panel.is_some()
+                || s.ext_host
+                    .term_popover
+                    .as_ref()
+                    .is_some_and(|pop| pop.visible && pop.pointer_inside_popover)
+            {
+                return;
+            }
+            // Protect the 3px protruding left edge of `#ext-drawer-resize-handle`.
+            let mx = f32::from(ev.position.x);
+            let my = f32::from(ev.position.y);
+            if mx >= sheet_left_x - 6.0 && my >= top_y && my <= sheet_bottom_y {
+                return;
+            }
+            let was_expanded = s.ext_host.drawer_expanded_90;
+            if was_expanded {
+                c.stop_propagation();
+            }
+            s.ext_close_drawer_on_outside_click(was_expanded, w, c);
+        }))
         // ── Left-edge resize handle (6px hit zone, double-click resets width) ──
         .child(
             div()

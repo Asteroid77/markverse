@@ -121,7 +121,7 @@ pub(in crate::desktop) fn render_left_body_and_drawer_sections(
                         MouseButton::Left,
                         cx.listener(move |s, _, w, c| {
                             c.stop_propagation();
-                            s.ext_open_drawer(&open_target, w, c);
+                            s.ext_toggle_or_open_drawer_from_list(&open_target, w, c);
                         }),
                     )
                     .child(

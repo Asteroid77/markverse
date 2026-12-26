@@ -450,6 +450,13 @@ pub(super) fn render_inline_math_paragraph(
                 rgb(c).into()
             } else if sp.link {
                 rgb(p.accent).into()
+            } else if matches!(
+                sp.term,
+                Some(crate::desktop::ext::TermSpanKind::ExplicitUnresolved)
+            ) {
+                rgb(if p.dark { 0xfbbf24 } else { 0xb45309 }).into()
+            } else if sp.term.is_some() {
+                rgb(p.heading_ink()).into()
             } else {
                 text_color
             };
@@ -495,6 +502,8 @@ pub(super) fn render_inline_math_paragraph(
                         .line_height(line_height)
                         .font_weight(if sp.bold {
                             FontWeight::BOLD
+                        } else if sp.term.is_some() && !sp.code {
+                            FontWeight::MEDIUM
                         } else {
                             base_weight
                         })
@@ -515,6 +524,38 @@ pub(super) fn render_inline_math_paragraph(
                             });
                     } else if selected {
                         el = el.bg(p.selection_bg());
+                    } else if let Some(tk) = sp.term {
+                        let resolved = tk != crate::desktop::ext::TermSpanKind::ExplicitUnresolved;
+                        let bg = if resolved {
+                            p.accent_soft(if p.dark { 0.14 } else { 0.075 })
+                        } else {
+                            Hsla {
+                                a: if p.dark { 0.15 } else { 0.09 },
+                                ..rgb(if p.dark { 0xf59e0b } else { 0xd97706 }).into()
+                            }
+                        };
+                        let border_c = Hsla {
+                            a: if resolved {
+                                if p.dark { 0.68 } else { 0.56 }
+                            } else {
+                                0.78
+                            },
+                            ..rgb(if resolved {
+                                p.accent
+                            } else if p.dark {
+                                0xf59e0b
+                            } else {
+                                0xd97706
+                            })
+                            .into()
+                        };
+                        el = el
+                            .px(px(2.))
+                            .rounded_t(px(4.))
+                            .bg(bg)
+                            .border_b(px(1.5))
+                            .border_dashed()
+                            .border_color(border_c);
                     } else if sp.code {
                         el = el.px(px(4.)).rounded(px(4.)).bg(Hsla {
                             a: if p.dark { 0.65 } else { 0.80 },
