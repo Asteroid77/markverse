@@ -963,9 +963,161 @@ pub fn link() -> Extension {
 }
 
 /// `raw`: Markdown source kept verbatim (inline math, footnote and image
-/// references, inline HTML). Read and written by the Markdown format only.
+/// references, inline HTML). Read and written by the Markdown format, with a
+/// currency-safe live `$...$` / `$$...$$` input rule so hand-typed inline math
+/// round-trips verbatim instead of getting escaped on save.
 pub fn raw() -> Extension {
     Extension::mark("raw", |_| marks::raw().1)
+        .add_input_rules(|cx| inline_math_input_rules(cx.schema))
+}
+
+fn is_escaped_dollar(bytes: &[u8], idx: usize) -> bool {
+    let mut slashes = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        slashes += 1;
+        i -= 1;
+    }
+    slashes % 2 == 1
+}
+
+/// Match a newly closed `$...$` or `$$...$$` inline math span at the end of `text`.
+fn find_trailing_inline_math(text: &str) -> Option<InputMatch> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len < 3 || bytes[len - 1] != b'$' {
+        return None;
+    }
+    let mut close_start = len;
+    while close_start > 0 && bytes[close_start - 1] == b'$' {
+        close_start -= 1;
+    }
+    let close_len = len - close_start;
+    if close_len != 1 && close_len != 2 {
+        return None;
+    }
+    if is_escaped_dollar(bytes, close_start) {
+        return None;
+    }
+    let is_double = close_len == 2;
+    let mut idx = close_start;
+    while idx > 0 {
+        idx -= 1;
+        if bytes[idx] == b'$' {
+            let run_end = idx + 1;
+            while idx > 0 && bytes[idx - 1] == b'$' {
+                idx -= 1;
+            }
+            let run_start = idx;
+            let run_len = run_end - run_start;
+            if is_escaped_dollar(bytes, run_start) {
+                continue;
+            }
+            if run_len == close_len {
+                let inner = &text[run_end..close_start];
+                if inner.contains('\n') || inner.contains('\u{fffc}') {
+                    return None;
+                }
+                if crate::formats::is_valid_inline_math_body(inner, is_double, None) {
+                    return Some(InputMatch {
+                        text: text[run_start..].to_owned(),
+                        groups: vec![Some((
+                            crate::model::utf16_len(&text[run_start..run_end]),
+                            inner.to_owned(),
+                        ))],
+                    });
+                }
+                return None;
+            }
+            // Different delimiter length (e.g. `$$x$` while typing `$$x$$`): wait for matching close.
+            return None;
+        }
+    }
+    None
+}
+
+/// Live typing input rule wrapping `$...$` / `$$...$$` with `raw(kind="math")`.
+pub fn inline_math_input_rules(schema: &Schema) -> Vec<InputRule> {
+    let Some(raw_ty) = schema.mark_type("raw") else {
+        return Vec::new();
+    };
+    let rule = InputRule::new(regex(r"\$$"), move |state, found, start, end| {
+        let is_double =
+            found.text.starts_with("$$") && found.text.ends_with("$$") && found.text.len() >= 5;
+        let from = state.selection().from();
+        if start > from || from > end {
+            return None;
+        }
+        // Reject single-dollar matches when immediately followed by a digit (e.g. `$5 and $|10`).
+        if !is_double
+            && let Ok(rpos) = state.doc().resolve(end)
+            && let Some(after_node) = rpos.node_after()
+            && after_node
+                .text()
+                .and_then(|t| t.chars().next())
+                .is_some_and(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        // Never convert inside code, links, or already-closed raw spans (allow completing an unclosed raw math span).
+        let mut blocked = false;
+        let mut has_raw_math = false;
+        state
+            .doc()
+            .nodes_between(start, from, &mut |node, _, _, _| {
+                if node.is_text() {
+                    for m in node.marks() {
+                        match m.ty().name() {
+                            "code" | "link" => {
+                                blocked = true;
+                                return false;
+                            }
+                            "raw" => {
+                                if m.attrs().get("kind").and_then(Value::as_str) == Some("math") {
+                                    has_raw_math = true;
+                                } else {
+                                    blocked = true;
+                                    return false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                true
+            });
+        if blocked {
+            return None;
+        }
+        // If `start..from` already ends with a closing `$` inside an existing `raw(math)` span,
+        // don't re-match across it.
+        if has_raw_math {
+            let existing = state.doc().text_between(start, from, Some(""), None);
+            if (is_double && existing.ends_with("$$")) || (!is_double && existing.ends_with('$')) {
+                return None;
+            }
+        }
+
+        let mut attrs = Attrs::new();
+        attrs.insert("kind".into(), Value::String("math".into()));
+        let mark = raw_ty.create(Some(attrs)).ok()?;
+
+        let existing_u16 = from.saturating_sub(start);
+        let typed_byte = crate::model::utf16_to_byte(&found.text, existing_u16);
+        let typed = &found.text[typed_byte..];
+        let mut tr = state.tr();
+        tr.insert_text(typed, Some(from), Some(to_end_clamped(state, end)));
+        let math_end = start + found.len_utf16();
+        tr.add_mark(start, math_end, mark).ok()?;
+        tr.remove_stored_mark_type(&raw_ty);
+        Some(tr)
+    })
+    .with_finder(find_trailing_inline_math);
+    vec![rule]
+}
+
+fn to_end_clamped(state: &EditorState, end: usize) -> usize {
+    end.min(state.doc().content().size())
 }
 
 /// `textAlign` with Tiptap's options (`types`: `heading`, `paragraph`;

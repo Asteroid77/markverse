@@ -816,45 +816,7 @@ fn normalize_latex_math_delimiters(input: &str) -> String {
 /// True when `input` appears to contain paired `$ ... $` or `$$ ... $$` math
 /// delimiters (excluding currency amounts like `$5 and $10`).
 fn contains_math_delimiters(input: &str) -> bool {
-    if input.contains("$$") {
-        let mut parts = input.split("$$");
-        let _ = parts.next();
-        if let Some(mid) = parts.next()
-            && parts.next().is_some()
-            && !mid.trim().is_empty()
-        {
-            return true;
-        }
-    }
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
-            let start = i + 1;
-            if let Some(rel_end) = input[start..].find('$') {
-                let inner = &input[start..start + rel_end];
-                let after_idx = start + rel_end + 1;
-                let next_digit = input
-                    .get(after_idx..)
-                    .and_then(|s| s.chars().next())
-                    .is_some_and(|c| c.is_ascii_digit());
-                let has_tex = inner.contains('\\') || inner.contains('^') || inner.contains('_');
-                if !inner.trim().is_empty()
-                    && !next_digit
-                    && ((!inner.starts_with(char::is_whitespace)
-                        && !inner.ends_with(char::is_whitespace))
-                        || has_tex)
-                {
-                    return true;
-                }
-                i = after_idx;
-                continue;
-            }
-            break;
-        }
-        i += 1;
-    }
-    false
+    !crate::rich_editor::formats::find_inline_math_ranges(input).is_empty()
 }
 
 /// Heuristic: does pasted clipboard text look like structured HTML markup

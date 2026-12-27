@@ -3767,6 +3767,7 @@ impl Render for Workbench {
         let vp_w = f32::from(window.viewport_size().width);
         if (vp_w - self.last_viewport_w).abs() > 1.0 {
             self.last_viewport_w = vp_w;
+            self.ext_sync_drawer_viewport_width(vp_w, cx);
             if !self.tabs.is_empty() {
                 self.tab_scroll.scroll_to_item(self.active);
             }
@@ -3992,7 +3993,7 @@ impl Render for Workbench {
             && has_left_rail
             && !self.focus_mode
             && !wide_toc_open
-            && (self.toc_hover || self.toc_narrow_open);
+            && (self.toc_hover || self.toc_narrow_open || self.ext_host.is_split_resizing());
         let motion_tok = cx.theme().motion_tokens().clone();
         let toc_peek = Presence::new("toc-peek", peek_open)
             .transition(
@@ -5021,13 +5022,30 @@ impl Render for Workbench {
                         )),
                 )
             })
-            .children(panel)
             .when_some(
-                crate::desktop::ext::drawer_overlay::render_drawer_overlay(
-                    self, viewport, p, cx,
-                ),
+                {
+                    let left_rail_safe_x = if self.focus_mode {
+                        0.0
+                    } else {
+                        sidebar_w
+                            + toc_dock_w
+                            + if toc_peek.should_render() {
+                                toc_inner_w + 18.0
+                            } else {
+                                0.0
+                            }
+                    };
+                    crate::desktop::ext::drawer_overlay::render_drawer_overlay(
+                        self,
+                        viewport,
+                        left_rail_safe_x,
+                        p,
+                        cx,
+                    )
+                },
                 |d, overlay| d.child(overlay),
             )
+            .children(panel)
             .when_some(
                 crate::desktop::ext::drawer_overlay::render_ext_resize_capture_overlay(self, cx),
                 |d, shield| d.child(shield),
@@ -5038,6 +5056,10 @@ impl Render for Workbench {
             )
             .when_some(
                 crate::desktop::ext::glossary_modal::render_glossary_modal(self, p, window, cx),
+                |d, modal| d.child(modal),
+            )
+            .when_some(
+                crate::desktop::ext::chart_modal::render_chart_modal(self, p, window, cx),
                 |d, modal| d.child(modal),
             )
             .when_some(

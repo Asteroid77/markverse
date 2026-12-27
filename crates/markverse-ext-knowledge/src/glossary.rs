@@ -1,7 +1,8 @@
 //! Glossary domain model, multi-tier resolution, Markdown definition codecs,
 //! and bounded auto-matching for term capsules.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
@@ -82,6 +83,7 @@ pub fn format_term_href(inline_def: Option<&str>) -> String {
                     ')' => out.push_str("%29"),
                     '<' => out.push_str("%3C"),
                     '>' => out.push_str("%3E"),
+                    '\\' => out.push_str("%5C"),
                     '%' => out.push_str("%25"),
                     _ => out.push(ch),
                 }
@@ -91,8 +93,11 @@ pub fn format_term_href(inline_def: Option<&str>) -> String {
     }
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -107,7 +112,10 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    match String::from_utf8(out) {
+        Ok(s) => Cow::Owned(s),
+        Err(_) => Cow::Borrowed(input),
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -205,10 +213,20 @@ fn parse_term_directive_open(line: &str) -> Option<(String, String)> {
 
 fn extract_quoted_attr(attrs: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=\"");
-    let start = attrs.find(&needle)? + needle.len();
-    let rest = &attrs[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].trim().to_owned())
+    let bytes = attrs.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = attrs[search_from..].find(&needle) {
+        let match_pos = search_from + rel;
+        let boundary_ok = match_pos == 0 || bytes[match_pos - 1].is_ascii_whitespace();
+        let value_start = match_pos + needle.len();
+        if boundary_ok {
+            let rest = &attrs[value_start..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].trim().to_owned());
+        }
+        search_from = value_start;
+    }
+    None
 }
 
 fn detect_fence_open(bytes: &[u8]) -> Option<(u8, usize)> {
@@ -217,11 +235,15 @@ fn detect_fence_open(bytes: &[u8]) -> Option<(u8, usize)> {
         return None;
     }
     let count = bytes.iter().take_while(|&&b| b == first).count();
-    if count >= 3 {
-        Some((first, count))
-    } else {
-        None
+    if count < 3 {
+        return None;
     }
+    // CommonMark §4.5: backtick fence info strings may not contain backticks (prevents
+    // inline triple-backtick code spans like ```` ```code``` ```` from opening a fence).
+    if first == b'`' && bytes[count..].contains(&b'`') {
+        return None;
+    }
+    Some((first, count))
 }
 
 fn is_fence_close(bytes: &[u8], fence_char: u8, min_len: usize) -> bool {
@@ -445,6 +467,11 @@ pub fn remove_term_from_markdown(source: &str, term: &str) -> String {
                 }
                 continue;
             }
+            // Non-matching `:::term{...}` block: copy verbatim so nested bullet lines inside
+            // unrelated definitions are never accidentally deleted.
+            out_lines.extend(lines[i..=close_idx].iter().cloned());
+            i = close_idx + 1;
+            continue;
         }
 
         if let Some((existing_term, _)) =
@@ -547,16 +574,38 @@ pub fn delete_term_from_file(path: &Path, term: &str) -> Result<(), String> {
     atomic_write_glossary(path, &updated)
 }
 
-/// Merged, bounded glossary index supporting priority lookup (`Document > Workspace > Global`)
-/// and longest-first auto-matching.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GlossaryIndex {
-    entries: HashMap<String, TermEntry>,
-    /// Secondary lookup map from slug `id` (e.g. `ext-atr`, `pe`) to canonical `entries` key.
-    by_id: HashMap<String, String>,
-    /// All entries sorted longest-term-first for deterministic auto-matching.
-    ordered: Vec<TermEntry>,
+fn scope_priority(scope: TermScope) -> u8 {
+    match scope {
+        TermScope::Document => 3,
+        TermScope::Workspace => 2,
+        TermScope::Global => 1,
+        TermScope::Inline => 0,
+    }
 }
+
+/// Merged, bounded glossary index supporting priority lookup (`Document > Workspace > Global`)
+/// and first-character bucketed, longest-first auto-matching without hot-path deep clones.
+#[derive(Clone, Debug, Default)]
+pub struct GlossaryIndex {
+    /// All entries stored once, sorted longest-term-first for deterministic auto-matching.
+    ordered: Vec<TermEntry>,
+    /// Canonical term key -> index in `ordered`.
+    entries: HashMap<String, usize>,
+    /// Secondary lookup map from slug `id` (e.g. `ext-atr`, `pe`) -> index in `ordered`.
+    by_id: HashMap<String, usize>,
+    /// First-char index (`term.chars().next()`) -> indices in `ordered` (preserving longest-first order).
+    first_char_buckets: HashMap<char, Vec<usize>>,
+    /// Maximum UTF-8 byte length of any term in `ordered`.
+    max_term_len: usize,
+}
+
+impl PartialEq for GlossaryIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.ordered == other.ordered
+    }
+}
+
+impl Eq for GlossaryIndex {}
 
 impl GlossaryIndex {
     /// Build a merged index with priority: `doc_entries > workspace_entries > global_entries`.
@@ -566,46 +615,75 @@ impl GlossaryIndex {
         workspace_entries: Vec<TermEntry>,
         global_entries: Vec<TermEntry>,
     ) -> Self {
-        let mut entries = HashMap::new();
-        let mut by_id = HashMap::new();
+        let mut dedup: HashMap<String, TermEntry> = HashMap::new();
         for batch in [doc_entries, workspace_entries, global_entries] {
             for entry in batch {
                 let key = canonical_key(&entry.term);
-                if key.is_empty() || entries.contains_key(&key) {
+                if key.is_empty() || dedup.contains_key(&key) {
                     continue;
                 }
-                if entries.len() >= MAX_GLOSSARY_TERMS {
+                if dedup.len() >= MAX_GLOSSARY_TERMS {
                     break;
                 }
-                if let Some(ref id) = entry.id {
-                    let id_key = canonical_key(id);
-                    if !id_key.is_empty() {
-                        by_id.entry(id_key).or_insert_with(|| key.clone());
-                    }
-                }
-                entries.insert(key, entry);
+                dedup.insert(key, entry);
             }
         }
-        let mut ordered: Vec<TermEntry> = entries.values().cloned().collect();
+        let mut ordered: Vec<TermEntry> = dedup.into_values().collect();
         ordered.sort_by(|a, b| {
             b.term
                 .len()
                 .cmp(&a.term.len())
                 .then_with(|| a.term.cmp(&b.term))
         });
+
+        let mut entries = HashMap::with_capacity(ordered.len());
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        let mut first_char_buckets: HashMap<char, Vec<usize>> = HashMap::new();
+        let mut max_term_len = 0usize;
+
+        for (idx, entry) in ordered.iter().enumerate() {
+            let key = canonical_key(&entry.term);
+            entries.insert(key, idx);
+            if let Some(ref id) = entry.id {
+                let id_key = canonical_key(id);
+                if !id_key.is_empty() {
+                    by_id
+                        .entry(id_key)
+                        .and_modify(|existing_idx| {
+                            if scope_priority(entry.scope)
+                                > scope_priority(ordered[*existing_idx].scope)
+                            {
+                                *existing_idx = idx;
+                            }
+                        })
+                        .or_insert(idx);
+                }
+            }
+            if let Some(first_ch) = entry.term.chars().next() {
+                first_char_buckets.entry(first_ch).or_default().push(idx);
+            }
+            max_term_len = max_term_len.max(entry.term.len());
+        }
+
         Self {
+            ordered,
             entries,
             by_id,
-            ordered,
+            first_char_buckets,
+            max_term_len,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.ordered.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.ordered.len()
+    }
+
+    pub fn max_term_len(&self) -> usize {
+        self.max_term_len
     }
 
     pub fn all_entries(&self) -> &[TermEntry] {
@@ -614,10 +692,44 @@ impl GlossaryIndex {
 
     pub fn lookup(&self, term_or_id: &str) -> Option<&TermEntry> {
         let k = canonical_key(term_or_id);
-        if let Some(entry) = self.entries.get(&k) {
-            return Some(entry);
+        let direct = self.entries.get(&k).map(|&i| &self.ordered[i]);
+        let via_id = self.by_id.get(&k).map(|&i| &self.ordered[i]);
+        match (direct, via_id) {
+            (Some(a), Some(b)) => {
+                if scope_priority(b.scope) > scope_priority(a.scope) {
+                    Some(b)
+                } else {
+                    Some(a)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
-        self.by_id.get(&k).and_then(|tk| self.entries.get(tk))
+    }
+
+    /// Zero-allocation check used on render hot paths to determine whether an explicit
+    /// `[label](term:...)` link resolves to a known definition or inline explanation.
+    pub fn is_explicit_resolved(&self, label: &str, href: &str) -> bool {
+        let trimmed = href.trim();
+        let Some(rest) = trimmed
+            .strip_prefix(TERM_URI_PREFIX)
+            .or_else(|| trimmed.strip_prefix("TERM:"))
+        else {
+            return false;
+        };
+        let decoded = percent_decode(rest.trim());
+        let cleaned = decoded.trim();
+        if cleaned.is_empty() {
+            return self.lookup(label).is_some();
+        }
+        if self.lookup(cleaned).is_some() {
+            return true;
+        }
+        if is_slug_like(cleaned) {
+            return self.lookup(label).is_some();
+        }
+        true
     }
 
     /// Resolve an explicit `[label](term:...)` capsule.
@@ -720,13 +832,16 @@ fn has_valid_boundaries(text: &str, start: usize, end: usize) -> bool {
     true
 }
 
-/// Find non-overlapping auto-matched glossary terms in `text`, skipping any `occupied`
-/// byte ranges (such as inline code, links, math, or explicit term capsules).
-pub fn find_auto_terms(
+/// Zero-clone hot-path matcher returning `(byte_range, entry_idx)` sorted by `byte_range.start`.
+///
+/// Uses `first_char_buckets` to skip all glossary entries whose leading character does not appear
+/// in `text`, while preserving exact longest-first matching priority and stepping by a single
+/// UTF-8 char on boundary/overlap rejection so later overlapping occurrences are never skipped.
+pub fn find_auto_term_ranges(
     text: &str,
     occupied: &[Range<usize>],
     index: &GlossaryIndex,
-) -> Vec<AutoTermMatch> {
+) -> Vec<(Range<usize>, usize)> {
     if text.is_empty() || index.is_empty() {
         return Vec::new();
     }
@@ -735,42 +850,73 @@ pub fn find_auto_terms(
         return Vec::new();
     }
 
-    let mut used: Vec<Range<usize>> = occupied.to_vec();
-    let mut matches = Vec::new();
+    // Gather candidate entry indices whose leading char actually occurs in `text`.
+    let mut seen_chars: HashSet<char> = HashSet::new();
+    let mut candidates: Vec<usize> = Vec::new();
+    for ch in text.chars() {
+        if seen_chars.insert(ch)
+            && let Some(bucket) = index.first_char_buckets.get(&ch)
+        {
+            candidates.extend_from_slice(bucket);
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // Indices in `ordered` are already sorted longest-term-first.
+    candidates.sort_unstable();
 
-    for entry in index.all_entries() {
+    let mut used: Vec<Range<usize>> = occupied.to_vec();
+    let mut matches: Vec<(Range<usize>, usize)> = Vec::new();
+
+    for entry_idx in candidates {
         if matches.len() >= MAX_AUTO_MATCHES_PER_BLOCK {
             break;
         }
-        let needle = entry.term.as_str();
-        if needle.is_empty() {
+        let needle = index.ordered[entry_idx].term.as_str();
+        if needle.is_empty() || needle.len() > text.len() {
             continue;
         }
         let mut search_from = 0usize;
-        while search_from < text.len() && matches.len() < MAX_AUTO_MATCHES_PER_BLOCK {
+        while search_from + needle.len() <= text.len() && matches.len() < MAX_AUTO_MATCHES_PER_BLOCK
+        {
             let Some(rel) = text[search_from..].find(needle) else {
                 break;
             };
             let start = search_from + rel;
             let end = start + needle.len();
-            search_from = end;
 
-            if !has_valid_boundaries(text, start, end) {
-                continue;
-            }
-            if used.iter().any(|r| r.start < end && start < r.end) {
+            if !has_valid_boundaries(text, start, end)
+                || used.iter().any(|r| r.start < end && start < r.end)
+            {
+                let step = text[start..].chars().next().map_or(1, char::len_utf8);
+                search_from = start + step;
                 continue;
             }
             used.push(start..end);
-            matches.push(AutoTermMatch {
-                byte_range: start..end,
-                entry: entry.clone(),
-            });
+            matches.push((start..end, entry_idx));
+            search_from = end;
         }
     }
 
-    matches.sort_by_key(|m| m.byte_range.start);
+    matches.sort_by_key(|(r, _)| r.start);
     matches
+}
+
+/// Find non-overlapping auto-matched glossary terms in `text`, skipping any `occupied`
+/// byte ranges (such as inline code, links, math, or explicit term capsules).
+pub fn find_auto_terms(
+    text: &str,
+    occupied: &[Range<usize>],
+    index: &GlossaryIndex,
+) -> Vec<AutoTermMatch> {
+    find_auto_term_ranges(text, occupied, index)
+        .into_iter()
+        .map(|(byte_range, idx)| AutoTermMatch {
+            byte_range,
+            entry: index.ordered[idx].clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -932,5 +1078,62 @@ mod tests {
         assert!(save_term_to_file(&path, "GPUI", "Rust").is_err());
         assert_eq!(fs::read(&path).unwrap(), bad);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn doc_directive_id_beats_global_exact_term_and_remove_preserves_other_blocks() {
+        let doc = parse_glossary_markdown(
+            ":::term{id=\"pe\" title=\"PE（市盈率）\"}\n文档定义\n:::\n\n:::term{id=\"roe\" title=\"ROE\"}\n- **PE**：不该被误删\n:::\n",
+            TermScope::Document,
+        );
+        let global = vec![TermEntry {
+            id: None,
+            term: "PE".into(),
+            definition: "全局 PE".into(),
+            scope: TermScope::Global,
+        }];
+        let idx = GlossaryIndex::build(doc, vec![], global);
+        let hit = idx.lookup("pe").unwrap();
+        assert_eq!(hit.scope, TermScope::Document);
+        assert_eq!(hit.definition, "文档定义");
+        assert!(idx.is_explicit_resolved("PE", "term:pe"));
+        assert!(!idx.is_explicit_resolved("NONE", "term:missing-slug"));
+
+        let src = ":::term{id=\"roe\" title=\"ROE\"}\n- **PE**：属于ROE块内部，绝不能误删\n:::\n\n*[PE]: 顶层待删定义\n";
+        let removed = remove_term_from_markdown(src, "PE");
+        assert!(removed.contains("- **PE**：属于ROE块内部，绝不能误删"));
+        assert!(!removed.contains("*[PE]: 顶层待删定义"));
+
+        // Inline triple-backtick code span must not open a fenced code block.
+        let inline_code_src = "```inline```\n*[EV]: 企业价值\n";
+        let parsed = parse_glossary_markdown(inline_code_src, TermScope::Document);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].term, "EV");
+
+        // Backslash in inline term definition roundtrips safely.
+        let escaped = format_term_href(Some(r"a\b (c)"));
+        assert!(!escaped.contains('\\'));
+        assert_eq!(
+            parse_term_href(&escaped),
+            Some(TermHref::InlineDef(r"a\b (c)".to_owned()))
+        );
+    }
+
+    #[test]
+    fn auto_match_steps_one_char_on_overlap_and_boundary_rejection() {
+        let idx = GlossaryIndex::build(
+            vec![TermEntry {
+                id: None,
+                term: "AB".into(),
+                definition: "def".into(),
+                scope: TermScope::Document,
+            }],
+            vec![],
+            vec![],
+        );
+        // "AAB AB": first "AB" at 1..3 is rejected by ASCII word boundary, next "AB" at 4..6 must still match.
+        let hits = find_auto_term_ranges("AAB AB", &[], &idx);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 4..6);
     }
 }

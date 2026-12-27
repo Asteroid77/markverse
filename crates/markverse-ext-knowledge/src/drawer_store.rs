@@ -202,10 +202,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn load_manifest(dir: &Path) -> Result<Option<DrawerManifest>, String> {
     let path = manifest_path(dir);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat manifest failed: {e}"))?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("stat manifest failed: {err}")),
+    };
     if meta.file_type().is_symlink() {
         return Err("refusing to read symlinked drawer manifest".to_owned());
     }
@@ -221,9 +222,10 @@ fn load_manifest(dir: &Path) -> Result<Option<DrawerManifest>, String> {
             manifest.schema_version
         ));
     }
-    manifest
-        .drawers
-        .retain(|d| is_safe_component(&d.id) && d.file == format!("{}.md", d.id));
+    let mut seen = std::collections::HashSet::new();
+    manifest.drawers.retain(|d| {
+        is_safe_component(&d.id) && d.file == format!("{}.md", d.id) && seen.insert(d.id.clone())
+    });
     Ok(Some(manifest))
 }
 
@@ -301,7 +303,7 @@ pub fn create_drawer_with_id(
         Some(raw) if manifest.drawers.iter().any(|d| d.id == raw) => {
             return Err(format!("drawer id '{raw}' already exists"));
         }
-        Some(raw) if dir.join(format!("{raw}.md")).exists() => {
+        Some(raw) if fs::symlink_metadata(dir.join(format!("{raw}.md"))).is_ok() => {
             return Err(format!(
                 "drawer file '{raw}.md' already exists on disk; refusing to overwrite"
             ));
@@ -310,7 +312,12 @@ pub fn create_drawer_with_id(
         None => {
             let mut candidate = generate_drawer_id(&manifest.drawers);
             let mut bump = 1u32;
-            while dir.join(format!("{candidate}.md")).exists() && bump < 10_000 {
+            while manifest.drawers.iter().any(|d| d.id == candidate)
+                || fs::symlink_metadata(dir.join(format!("{candidate}.md"))).is_ok()
+            {
+                if bump >= 10_000 {
+                    return Err("failed to allocate unique drawer id".to_owned());
+                }
                 candidate = format!("d-{:x}-{bump}", now_ms());
                 bump += 1;
             }
@@ -428,15 +435,22 @@ pub fn delete_drawer(
         return Ok(());
     };
     let removed = manifest.drawers.remove(idx);
+    // Commit manifest update/removal FIRST so a manifest I/O error never orphans a deleted `.md`.
+    if manifest.drawers.is_empty() {
+        if let Err(err) = fs::remove_file(manifest_path(&dir))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("remove drawer manifest failed: {err}"));
+        }
+    } else {
+        save_manifest(&dir, &manifest)?;
+    }
     let file_path = dir.join(&removed.file);
-    if file_path.exists() {
+    if fs::symlink_metadata(&file_path).is_ok() {
         let _ = fs::remove_file(&file_path);
     }
     if manifest.drawers.is_empty() {
-        let _ = fs::remove_file(manifest_path(&dir));
         let _ = fs::remove_dir(&dir);
-    } else {
-        save_manifest(&dir, &manifest)?;
     }
     Ok(())
 }

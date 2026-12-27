@@ -7,8 +7,8 @@ use super::hooks::{
 use super::images::{parse_frontmatter_entries, render_image_card, render_inline_badge_image};
 use super::inline::{
     collect_code_spans, collect_inline_spans_with_glossary, detect_callout,
-    is_standalone_math_paragraph, render_inline_math_paragraph, render_math_editor_card,
-    trim_leading_spans,
+    is_standalone_math_paragraph, render_inline_math_live_preview, render_inline_math_paragraph,
+    render_math_editor_card, trim_leading_spans,
 };
 use super::layout::{TableDrag, TableDragAxis, TableResize, TableResizeAxis};
 use super::preview::compute_table_col_shares;
@@ -102,12 +102,21 @@ pub(in crate::desktop) fn render_block_node(
                 && !writer.read_only
                 && sel.from() >= node_pos
                 && sel.to() <= node_pos + node.node_size();
-            let heading_body = if !editing_heading && runs_spec.iter().any(|sp| sp.math) {
+            let has_inline_math = runs_spec.iter().any(|sp| sp.math);
+            let live_math_preview = if editing_heading && has_inline_math {
+                render_inline_math_live_preview(
+                    &text, &runs_spec, node_pos, font_size, prose_size, p, cx,
+                )
+            } else {
+                None
+            };
+            let heading_body = if !editing_heading && has_inline_math {
                 render_inline_math_paragraph(
                     writer,
                     &text,
                     &runs_spec,
                     node_pos,
+                    content_start,
                     font_size,
                     line_height,
                     weight,
@@ -141,7 +150,10 @@ pub(in crate::desktop) fn render_block_node(
             div()
                 .w_full()
                 .mb(px(hm.margin_bottom))
+                .flex()
+                .flex_col()
                 .child(heading_body)
+                .when_some(live_math_preview, |d, el| d.child(el))
                 .into_any_element()
         }
         "paragraph" => {
@@ -235,12 +247,14 @@ pub(in crate::desktop) fn render_block_node(
                     cx,
                 );
             }
-            if !editing_para && inline_images.is_empty() && runs_spec.iter().any(|sp| sp.math) {
+            let has_inline_math = runs_spec.iter().any(|sp| sp.math);
+            if !editing_para && inline_images.is_empty() && has_inline_math {
                 return render_inline_math_paragraph(
                     writer,
                     &text,
                     &runs_spec,
                     node_pos,
+                    content_start,
                     font_size,
                     line_height,
                     base_weight,
@@ -250,6 +264,13 @@ pub(in crate::desktop) fn render_block_node(
                     cx,
                 );
             }
+            let live_math_preview = if editing_para && !standalone_math && has_inline_math {
+                render_inline_math_live_preview(
+                    &text, &runs_spec, node_pos, font_size, prose_size, p, cx,
+                )
+            } else {
+                None
+            };
             let mut para_box = div()
                 .w_full()
                 .py(px(if bctx.in_table { 0. } else { 1. }))
@@ -273,7 +294,8 @@ pub(in crate::desktop) fn render_block_node(
                     dimmed,
                     align: TextAlign::Left,
                     text_color,
-                });
+                })
+                .when_some(live_math_preview, |d, el| d.child(el));
             if inline_images.len() == 1 {
                 let (img_node, img_pos) = &inline_images[0];
                 para_box =
@@ -1160,19 +1182,6 @@ pub(in crate::desktop) fn render_block_node(
             } else {
                 0
             };
-            let default_col_shares = if writer.table_auto_width {
-                compute_table_col_shares(node)
-            } else if header_col_count > 0 {
-                vec![1.0 / (header_col_count as f32); header_col_count]
-            } else {
-                Vec::new()
-            };
-            let col_shares = writer
-                .table_col_shares
-                .get(&my_table_id)
-                .filter(|s| s.len() == header_col_count && !s.is_empty())
-                .cloned()
-                .unwrap_or(default_col_shares);
             let is_active =
                 !writer.read_only && writer.caret_placed && bctx.active_table_pos == Some(node_pos);
             let active_multi_select = writer
@@ -1207,6 +1216,57 @@ pub(in crate::desktop) fn render_block_node(
                     }
                 }
             }
+            let surface = floating_palette(p);
+            // Check stacked-card eligibility BEFORE computing grid column shares so narrow
+            // drawers skip full-table width estimation altogether.
+            let auto_stack_w =
+                crate::desktop::ext::responsive_table::auto_stack_width_for_prose_table(
+                    writer,
+                    header_col_count,
+                    row_count,
+                    has_rowspan || has_colspan || !is_regular_grid,
+                );
+            if let Some(avail_col) = auto_stack_w
+                && !writer.ext_table_force_grid.contains(&my_table_id)
+            {
+                let stacked = crate::desktop::ext::responsive_table::render_stacked_prose_table(
+                    writer,
+                    node,
+                    node_pos,
+                    my_table_id,
+                    avail_col,
+                    is_active,
+                    &selected_cells,
+                    bctx,
+                    code_idx,
+                    task_idx,
+                    table_idx,
+                    cx,
+                );
+                return wrap_prose_table_with_toolbar(
+                    stacked,
+                    None,
+                    my_table_id,
+                    is_active,
+                    writer,
+                    surface,
+                    cx,
+                );
+            }
+
+            let default_col_shares = if writer.table_auto_width {
+                compute_table_col_shares(node)
+            } else if header_col_count > 0 {
+                vec![1.0 / (header_col_count as f32); header_col_count]
+            } else {
+                Vec::new()
+            };
+            let col_shares = writer
+                .table_col_shares
+                .get(&my_table_id)
+                .filter(|s| s.len() == header_col_count && !s.is_empty())
+                .cloned()
+                .unwrap_or(default_col_shares);
             let can_reorder_rows = !writer.read_only
                 && writer.slash.is_none()
                 && writer.block_drag.is_none()
@@ -1244,41 +1304,6 @@ pub(in crate::desktop) fn render_block_node(
             let hovered_this_table = writer
                 .hovered_table
                 .filter(|(tpos, _, _)| *tpos == node_pos);
-            let surface = floating_palette(p);
-            let auto_stack_w =
-                crate::desktop::ext::responsive_table::auto_stack_width_for_prose_table(
-                    writer,
-                    header_col_count,
-                    row_count,
-                    has_rowspan || has_colspan || !is_regular_grid,
-                );
-            if let Some(avail_col) = auto_stack_w
-                && !writer.ext_table_force_grid.contains(&my_table_id)
-            {
-                let stacked = crate::desktop::ext::responsive_table::render_stacked_prose_table(
-                    writer,
-                    node,
-                    node_pos,
-                    my_table_id,
-                    avail_col,
-                    is_active,
-                    &selected_cells,
-                    bctx,
-                    code_idx,
-                    task_idx,
-                    table_idx,
-                    cx,
-                );
-                return wrap_prose_table_with_toolbar(
-                    stacked,
-                    None,
-                    my_table_id,
-                    is_active,
-                    writer,
-                    surface,
-                    cx,
-                );
-            }
 
             let table_border_color = if is_active || active_drag.is_some() {
                 Hsla {

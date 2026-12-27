@@ -179,6 +179,35 @@ impl ProseEngine {
 
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Input);
+        // Typing an ASCII digit directly after a single-dollar `raw(math)` span (e.g.
+        // typing `$192到$143` char-by-char where `$192到$` matched before `143` was typed)
+        // invalidates single-dollar math per Markdown's currency guard; unwrap `raw(math)`
+        // so live state and Markdown round-trip stay consistent.
+        if from == to
+            && !self.in_code_block()
+            && text.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && let Ok(rpos) = self.state.doc().resolve(from)
+            && rpos.parent().inline_content()
+            && let Some(raw_ty) = self.state.schema().mark_type("raw")
+            && let Some(prev_node) = rpos.node_before()
+            && prev_node.is_text()
+            && let Some(prev_text) = prev_node.text()
+            && prev_text.starts_with('$')
+            && prev_text.ends_with('$')
+            && !prev_text.starts_with("$$")
+            && let Some(raw_mark) = prev_node.marks().iter().find(|m| {
+                m.ty().name() == "raw"
+                    && m.attrs().get("kind").and_then(Value::as_str) == Some("math")
+            })
+        {
+            let span_start = from.saturating_sub(prev_node.node_size());
+            let _ = tr.remove_mark(
+                span_start,
+                from,
+                crate::rich_editor::transform::MarkMatch::Mark(raw_mark.clone()),
+            );
+            tr.remove_stored_mark_type(&raw_ty);
+        }
         // Pressing Space right at the closing edge of an inline `code` pill
         // (left is `code`, right is not `code`, e.g. `` `121`|12121 ``) should
         // insert the space outside the pill instead of stretching it with trailing spaces.

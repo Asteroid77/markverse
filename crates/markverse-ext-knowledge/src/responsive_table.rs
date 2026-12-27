@@ -87,11 +87,13 @@ pub fn normalize_header_label(raw: &str, col_idx: usize) -> String {
             prev_ws = false;
         }
     }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
+    if prev_ws {
+        out.pop();
+    }
+    if out.is_empty() {
         format!("列 {}", col_idx + 1)
     } else {
-        trimmed.to_owned()
+        out
     }
 }
 
@@ -110,6 +112,9 @@ pub fn field_layout_for_header(avail_col: f32, header_label: &str) -> TableField
 
 /// Compute a clean bounded width (in DIP) for the left label column in `TwoColumnKv` mode.
 pub fn kv_label_column_width(avail_col: f32) -> f32 {
+    if !avail_col.is_finite() {
+        return 92.0;
+    }
     (avail_col * 0.30).clamp(92.0, 138.0)
 }
 
@@ -163,5 +168,7 @@ mod tests {
             "笔数 / 胜率 (均盈 / 均亏)"
         );
         assert_eq!(normalize_header_label("   \n\t ", 0), "列 1");
+        assert_eq!(kv_label_column_width(f32::NAN), 92.0);
+        assert_eq!(kv_label_column_width(f32::INFINITY), 92.0);
     }
 }

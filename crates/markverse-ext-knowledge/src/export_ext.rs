@@ -103,11 +103,12 @@ fn escape_html(s: &str) -> String {
 }
 
 fn unescape_basic_html(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Decode `&amp;` LAST so `&amp;lt;` becomes `&lt;` instead of `<`.
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 fn render_capsule_html(
@@ -189,10 +190,18 @@ fn upgrade_term_links(html: &str, index: &GlossaryIndex) -> String {
 }
 
 fn extract_href_attr(open_tag: &str) -> Option<String> {
-    let idx = open_tag.find("href=\"")?;
-    let rest = &open_tag[idx + 6..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+    let bytes = open_tag.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = open_tag[search_from..].find("href=\"") {
+        let idx = search_from + rel;
+        if idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            let rest = &open_tag[idx + 6..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].to_owned());
+        }
+        search_from = idx + 6;
+    }
+    None
 }
 
 fn strip_tags(s: &str) -> String {
@@ -209,9 +218,31 @@ fn strip_tags(s: &str) -> String {
     unescape_basic_html(&out)
 }
 
+fn is_html_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
     let mut out = String::with_capacity(html.len() + 256);
-    let mut skip_depth: usize = 0;
+    // Stack of open elements tracked whenever we are inside a skipped subtree (`(tag_name, is_skip_root)`).
+    let mut skip_stack: Vec<(String, bool)> = Vec::new();
+    let mut skip_roots: usize = 0;
     let mut i = 0usize;
     let bytes = html.as_bytes();
 
@@ -223,16 +254,22 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
             };
             let end = i + end_rel;
             let tag = &html[i..=end];
+            if tag.starts_with("<!--") || tag.starts_with("<!") || tag.starts_with("<?") {
+                out.push_str(tag);
+                i = end + 1;
+                continue;
+            }
             let lower = tag.to_ascii_lowercase();
             let is_closing = lower.starts_with("</");
             let is_self_closing = lower.ends_with("/>");
             let tag_name = extract_tag_name(&lower);
-            let skip_tag = matches!(
+            let is_skip_root = matches!(
                 tag_name,
                 "pre"
                     | "code"
                     | "a"
                     | "svg"
+                    | "math"
                     | "style"
                     | "script"
                     | "h1"
@@ -243,14 +280,23 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
                     | "h6"
             ) || (tag_name == "span" && lower.contains("mv-term"));
 
-            if skip_tag && !is_self_closing {
-                if is_closing {
-                    skip_depth = skip_depth.saturating_sub(1);
-                } else {
-                    skip_depth += 1;
+            if is_closing {
+                if let Some(pos) = skip_stack.iter().rposition(|(name, _)| name == tag_name) {
+                    for (_, was_root) in skip_stack.drain(pos..) {
+                        if was_root {
+                            skip_roots = skip_roots.saturating_sub(1);
+                        }
+                    }
                 }
-            } else if is_closing && tag_name == "span" && skip_depth > 0 {
-                skip_depth = skip_depth.saturating_sub(1);
+            } else if !is_self_closing && !is_html_void_tag(tag_name) && !tag_name.is_empty() {
+                if is_skip_root {
+                    skip_roots += 1;
+                    skip_stack.push((tag_name.to_owned(), true));
+                } else if skip_roots > 0 {
+                    // Track nested plain tags (e.g. `<span>` inside `<h1>` or `mv-term`) so
+                    // their closing tags only pop themselves and never prematurely drain `skip_roots`.
+                    skip_stack.push((tag_name.to_owned(), false));
+                }
             }
 
             out.push_str(tag);
@@ -258,26 +304,28 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
         } else {
             let next_tag = html[i..].find('<').map_or(html.len(), |r| i + r);
             let segment = &html[i..next_tag];
-            if skip_depth > 0 || segment.trim().is_empty() {
+            if skip_roots > 0 || segment.trim().is_empty() {
                 out.push_str(segment);
             } else {
-                let hits = find_auto_terms(segment, &[], index);
+                // Decode entities before matching so `&amp;` isn't corrupted and terms like `R&D` match.
+                let decoded = unescape_basic_html(segment);
+                let hits = find_auto_terms(&decoded, &[], index);
                 if hits.is_empty() {
                     out.push_str(segment);
                 } else {
                     let mut pos = 0usize;
                     for hit in hits {
-                        out.push_str(&segment[pos..hit.byte_range.start]);
-                        let matched = &segment[hit.byte_range.clone()];
+                        out.push_str(&escape_html(&decoded[pos..hit.byte_range.start]));
+                        let matched_escaped = escape_html(&decoded[hit.byte_range.clone()]);
                         out.push_str(&render_capsule_html(
-                            matched,
+                            &matched_escaped,
                             &hit.entry.term,
                             Some(&hit.entry.definition),
                             hit.entry.scope,
                         ));
                         pos = hit.byte_range.end;
                     }
-                    out.push_str(&segment[pos..]);
+                    out.push_str(&escape_html(&decoded[pos..]));
                 }
             }
             i = next_tag;
@@ -320,6 +368,38 @@ mod tests {
             out.contains("<span class=\"mv-term\" tabindex=\"0\">GPUI<span class=\"mv-term-tip\">")
         );
         assert!(out.contains("<code>GPUI</code>"));
+        assert_eq!(out.matches("class=\"mv-term\"").count(), 2);
+    }
+
+    #[test]
+    fn skips_mathml_nested_spans_and_handles_html_entities_safely() {
+        let idx = GlossaryIndex::build(
+            vec![
+                TermEntry {
+                    id: None,
+                    term: "R&D".into(),
+                    definition: "研发投入".into(),
+                    scope: TermScope::Document,
+                },
+                TermEntry {
+                    id: None,
+                    term: "PE".into(),
+                    definition: "市盈率".into(),
+                    scope: TermScope::Document,
+                },
+            ],
+            vec![],
+            vec![],
+        );
+        let html = "<h1><span>标题</span> PE</h1><p><math><mi>PE</mi></math> 关注 R&amp;D 与 &amp;lt;tag&amp;gt; 和 PE。</p>";
+        let out = enhance_exported_html(html, &idx, true);
+        // Nested <span> inside <h1> must not cause PE in <h1> to be highlighted.
+        assert!(out.contains("<h1><span>标题</span> PE</h1>"));
+        // MathML content must stay untouched.
+        assert!(out.contains("<math><mi>PE</mi></math>"));
+        // R&D matches via decoded entity and re-escapes cleanly; &amp;lt; stays escaped.
+        assert!(out.contains("R&amp;D<span class=\"mv-term-tip\">"));
+        assert!(out.contains("&amp;lt;tag&amp;gt;"));
         assert_eq!(out.matches("class=\"mv-term\"").count(), 2);
     }
 }

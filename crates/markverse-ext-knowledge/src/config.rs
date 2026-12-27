@@ -2,8 +2,13 @@
 //! to prevent schema migration conflicts when tracking upstream updates.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DRAWER_WIDTH_DEFAULT: f32 = 520.0;
@@ -30,6 +35,8 @@ pub struct ExtConfig {
     pub left_drawer_section_collapsed: bool,
     /// Whether multi-column tables automatically morph into vertical stacked cards in narrow containers.
     pub responsive_table_cards: bool,
+    /// Remembered last folder used when picking an interactive HTML chart file.
+    pub last_chart_dir: Option<String>,
 }
 
 impl Default for ExtConfig {
@@ -42,6 +49,7 @@ impl Default for ExtConfig {
             left_drawer_section_height: LEFT_DRAWER_HEIGHT_DEFAULT,
             left_drawer_section_collapsed: false,
             responsive_table_cards: true,
+            last_chart_dir: None,
         }
     }
 }
@@ -110,16 +118,41 @@ pub fn load_config(path: &Path) -> ExtConfig {
     raw.normalized()
 }
 
-/// Atomically persist config via sibling temporary file + rename.
+/// Atomically persist config via unique sibling temporary file + fsync + rename.
 pub fn save_config(path: &Path, config: &ExtConfig) -> Result<(), String> {
     let normalized = config.clone().normalized();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
     }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to overwrite symlinked ext config".to_owned());
+    }
     let json = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("serialize ext config failed: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("write temp ext config failed: {e}"))?;
+    let pid = std::process::id();
+    let seq = CFG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let base_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ext-knowledge.json".to_owned());
+    let tmp = path.with_file_name(format!(".{base_name}.tmp.{pid}.{ts}.{seq}"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create temp ext config failed: {e}"))?;
+    if let Err(e) = file.write_all(&json).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp ext config failed: {e}"));
+    }
+    drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("commit ext config failed: {e}")
@@ -148,6 +181,7 @@ mod tests {
             left_drawer_section_height: 12.0,
             left_drawer_section_collapsed: true,
             responsive_table_cards: false,
+            last_chart_dir: Some("/tmp/charts".to_owned()),
         };
         save_config(&path, &cfg).unwrap();
         let loaded = load_config(&path);

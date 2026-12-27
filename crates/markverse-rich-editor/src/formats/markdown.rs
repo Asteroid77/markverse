@@ -294,6 +294,100 @@ pub struct BlockSpan {
     pub range: std::ops::Range<usize>,
 }
 
+/// Whether `bytes[idx]` is preceded by an odd number of ASCII backslashes (`\`).
+fn is_escaped_at(bytes: &[u8], idx: usize) -> bool {
+    let mut slashes = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        slashes += 1;
+        i -= 1;
+    }
+    slashes % 2 == 1
+}
+
+/// Find the byte offset (relative to `search_from`) of the next `$` or `$$` run whose
+/// exact delimiter length matches `is_double` (matching CommonMark/mdast `math_text`).
+fn find_closing_math_delim(s: &str, search_from: usize, is_double: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut j = search_from;
+    while j < bytes.len() {
+        if bytes[j] == b'$' {
+            let run_start = j;
+            while j < bytes.len() && bytes[j] == b'$' {
+                j += 1;
+            }
+            let run_len = j - run_start;
+            if (is_double && run_len == 2) || (!is_double && run_len == 1) {
+                return Some(run_start - search_from);
+            }
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Whether `inner` (the body between `$...$` or `$$...$$` delimiters) is a valid
+/// currency-safe inline math expression.
+///
+/// Single source of truth shared by the Markdown reader, live typing `InputRule`,
+/// clipboard paste detector, and desktop visual renderer so every layer agrees on
+/// which `$...$` spans are math vs. currency literals like `$5 and $10`.
+pub fn is_valid_inline_math_body(inner: &str, is_double: bool, next_char: Option<char>) -> bool {
+    if inner.trim().is_empty() || inner.contains('\u{fffc}') {
+        return false;
+    }
+    if is_double {
+        return true;
+    }
+    if next_char.is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let has_tex_signal = inner.contains('\\') || inner.contains('^') || inner.contains('_');
+    let starts_ws = inner.starts_with(char::is_whitespace);
+    let ends_ws = inner.ends_with(char::is_whitespace);
+    (!starts_ws && !ends_ws) || (starts_ws && ends_ws) || has_tex_signal
+}
+
+/// Find all currency-safe inline `$...$` / `$$...$$` math ranges in plain text `s`.
+///
+/// Each returned tuple is `(start_byte, end_byte, delim_len)` where `delim_len` is `1` or `2`.
+pub fn find_inline_math_ranges(s: &str) -> Vec<(usize, usize, usize)> {
+    if !s.contains('$') {
+        return Vec::new();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && !is_escaped_at(bytes, i) {
+            let mut run_end = i + 1;
+            while run_end < bytes.len() && bytes[run_end] == b'$' {
+                run_end += 1;
+            }
+            let dlen = run_end - i;
+            if dlen == 1 || dlen == 2 {
+                let is_double = dlen == 2;
+                let search_from = run_end;
+                if let Some(rel_end) = find_closing_math_delim(s, search_from, is_double) {
+                    let inner = &s[search_from..search_from + rel_end];
+                    let end_idx = search_from + rel_end + dlen;
+                    let next_char = s.get(end_idx..).and_then(|r| r.chars().next());
+                    if is_valid_inline_math_body(inner, is_double, next_char) {
+                        out.push((i, end_idx, dlen));
+                        i = end_idx;
+                        continue;
+                    }
+                }
+            }
+            i = run_end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// CommonMark with GFM, front matter and math: what the source view also
 /// recognizes, so neither view reads the other's syntax as text.
 fn parse_options() -> markdown::ParseOptions {
@@ -796,24 +890,13 @@ impl<'a> Reader<'a> {
                 let source = self
                     .slice(node)
                     .map_or_else(|| format!("${}$", m.value), str::to_owned);
-                // Accept `$$ ... $$` unconditionally (spaces inside display fences are valid LaTeX).
-                // For single `$ ... $`, reject prices like `$5 and $10` while allowing
-                // `$ \frac{a}{b} $` when unmistakable LaTeX syntax (`\`, `^`, `_`) is present.
                 let next = node
                     .position()
                     .and_then(|p| self.source.get(p.end.offset..))
                     .and_then(|rest| rest.chars().next());
                 let is_double =
                     source.starts_with("$$") && source.ends_with("$$") && source.len() >= 5;
-                let has_tex_signal =
-                    m.value.contains('\\') || m.value.contains('^') || m.value.contains('_');
-                let math = !m.value.trim().is_empty()
-                    && (is_double
-                        || (!next.is_some_and(|c| c.is_ascii_digit())
-                            && ((!m.value.starts_with(char::is_whitespace)
-                                && !m.value.ends_with(char::is_whitespace))
-                                || has_tex_signal)));
-                if math {
+                if is_valid_inline_math_body(&m.value, is_double, next) {
                     self.raw_inline("math", &source, marks, out);
                 } else {
                     out.extend(self.text(&source, marks.to_vec()));

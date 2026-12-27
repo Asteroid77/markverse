@@ -600,7 +600,7 @@ impl ProseEngine {
             if tr.replace_with(from, to, vec![node].into()).is_err() {
                 return false;
             }
-            let new_to = from + inner.chars().count();
+            let new_to = from + crate::rich_editor::model::utf16_len(inner);
             let next_sel = TextSelection::create(tr.doc(), from, Some(new_to));
             tr.set_selection(next_sel);
         } else {
@@ -614,7 +614,7 @@ impl ProseEngine {
             if tr.replace_with(from, to, vec![node].into()).is_err() {
                 return false;
             }
-            let new_to = from + wrapped.chars().count();
+            let new_to = from + crate::rich_editor::model::utf16_len(&wrapped);
             let next_sel = TextSelection::create(tr.doc(), from, Some(new_to));
             tr.set_selection(next_sel);
         }

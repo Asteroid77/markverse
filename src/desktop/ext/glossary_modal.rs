@@ -29,25 +29,13 @@ pub(in crate::desktop) fn render_glossary_modal(
     let has_workspace = wb.folder.is_some();
     let has_selection = wb.ext_host.glossary_apply_selection.is_some();
     let active_scope = wb.ext_host.glossary_target_scope;
-    let query = wb
+    let raw_query = wb
         .ext_host
         .glossary_search_input
         .read(cx)
         .value()
-        .to_lowercase();
-
-    let all_entries: Vec<_> = wb
-        .ext_host
-        .glossary
-        .all_entries()
-        .iter()
-        .filter(|e| {
-            query.is_empty()
-                || e.term.to_lowercase().contains(&query)
-                || e.definition.to_lowercase().contains(&query)
-        })
-        .cloned()
-        .collect();
+        .to_string();
+    let entries_slice = wb.ext_host.glossary.all_entries();
 
     // Scope selector backed by author's native `UiSegmented` control
     let scope_options: Vec<(&'static str, TermScope)> = if has_workspace {
@@ -83,175 +71,200 @@ pub(in crate::desktop) fn render_glossary_modal(
         cx,
     );
 
-    let mut list_box = div()
-        .id("ext-glossary-entries")
-        .w_full()
-        .max_h(px(210.))
-        .overflow_y_scroll()
-        .track_scroll(&wb.ext_host.glossary_list_scroll)
-        .flex()
-        .flex_col()
-        .gap(px(4.));
-
-    if all_entries.is_empty() {
-        list_box = list_box.child(
-            div()
-                .py(px(18.))
+    let list_box = wb
+        .ext_host
+        .with_filtered_glossary_indices(&raw_query, |matched_indices| {
+            let mut list_box = div()
+                .id("ext-glossary-entries")
+                .w_full()
+                .max_h(px(210.))
+                .overflow_y_scroll()
+                .track_scroll(&wb.ext_host.glossary_list_scroll)
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
-                .text_color(rgb(p.muted))
-                .child(if query.is_empty() {
-                    "暂无自定义术语，可在上方添加第一条术语解释。"
-                } else {
-                    "没有匹配的术语。"
-                }),
-        );
-    } else {
-        for (idx, entry) in all_entries.into_iter().enumerate() {
-            let edit_term = entry.term.clone();
-            let edit_def = entry.definition.clone();
-            let edit_scope = entry.scope;
-            let insert_term = entry.term.clone();
-            let del_term = entry.term.clone();
-            let del_scope = entry.scope;
+                .flex_col()
+                .gap(px(4.));
 
-            list_box = list_box.child(
-                div()
-                    .id(("ext-glossary-row", idx))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(Hsla {
-                        a: if p.dark { 0.4 } else { 0.55 },
-                        ..rgb(p.rail).into()
-                    })
-                    .border_1()
-                    .border_color(Hsla {
-                        a: 0.45,
-                        ..rgb(p.edge).into()
-                    })
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
+            if matched_indices.is_empty() {
+                list_box = list_box.child(
+                    div()
+                        .py(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
+                        .text_color(rgb(p.muted))
+                        .child(if raw_query.is_empty() {
+                            "暂无自定义术语，可在上方添加第一条术语解释。"
+                        } else {
+                            "没有匹配的术语。"
+                        }),
+                );
+            } else {
+                for (idx, &entry_idx) in matched_indices.iter().enumerate() {
+                    let entry = &entries_slice[entry_idx];
+                    let edit_term = entry.term.clone();
+                    let edit_def = entry.definition.clone();
+                    let edit_scope = entry.scope;
+                    let insert_term = entry.term.clone();
+                    let del_term = entry.term.clone();
+                    let del_scope = entry.scope;
+
+                    list_box = list_box.child(
                         div()
-                            .flex_1()
+                            .id(("ext-glossary-row", idx))
+                            .w_full()
                             .min_w_0()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(Hsla {
+                                a: if p.dark { 0.4 } else { 0.55 },
+                                ..rgb(p.rail).into()
+                            })
+                            .border_1()
+                            .border_color(Hsla {
+                                a: 0.45,
+                                ..rgb(p.edge).into()
+                            })
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .items_start()
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(6.))
+                                    .flex_col()
+                                    .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(p.ink))
-                                            .child(entry.term.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px((ui - 0.5).clamp(11.5, 14.5)))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(p.ink))
+                                                    .child(entry.term.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(999.))
+                                                    .bg(p.accent_soft(if p.dark {
+                                                        0.2
+                                                    } else {
+                                                        0.1
+                                                    }))
+                                                    .text_size(px((ui - 3.0).max(10.0)))
+                                                    .text_color(rgb(p.accent))
+                                                    .child(entry.scope.label_zh()),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(999.))
-                                            .bg(p.accent_soft(if p.dark { 0.2 } else { 0.1 }))
-                                            .text_size(px((ui - 3.0).max(10.0)))
-                                            .text_color(rgb(p.accent))
-                                            .child(entry.scope.label_zh()),
+                                            .text_size(px((ui - 1.0).clamp(11.0, 14.0)))
+                                            .line_height(relative(1.4))
+                                            .text_color(rgb(p.muted))
+                                            .child(entry.definition.clone()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px((ui - 1.0).clamp(11.0, 14.0)))
-                                    .line_height(relative(1.4))
-                                    .text_color(rgb(p.muted))
-                                    .child(entry.definition.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(
-                                UiButton::new(("ext-term-insert-row", idx), "插入", p)
-                                    .tone(ButtonTone::Ghost)
-                                    .scale(ButtonScale::Sm)
-                                    .accent(true)
-                                    .tooltip("插入术语胶囊到正文光标处")
-                                    .on_click(cx.listener(move |s, _, w, c| {
-                                        s.ext_insert_term_into_active_doc(&insert_term, w, c);
-                                    })),
-                            )
-                            .child(
-                                IconButton::new(
-                                    ("ext-term-edit-row", idx),
-                                    "edit",
-                                    format!("编辑术语 - {}", edit_term),
-                                    p,
-                                )
-                                .compact()
-                                .quiet()
-                                .on_click(cx.listener(
-                                    move |s, _, w, c| {
-                                        s.ext_host.glossary_target_scope = edit_scope;
-                                        s.ext_host.glossary_editing_original =
-                                            Some((edit_term.clone(), edit_scope));
-                                        s.ext_host.glossary_term_input.update(c, |st, cx| {
-                                            st.set_value(edit_term.clone(), w, cx)
-                                        });
-                                        s.ext_host.glossary_def_input.update(c, |st, cx| {
-                                            st.set_value(edit_def.clone(), w, cx)
-                                        });
-                                        c.notify();
-                                    },
-                                )),
-                            )
-                            .child({
-                                let pending_del = wb
-                                    .ext_host
-                                    .glossary_delete_confirm
-                                    .as_ref()
-                                    .is_some_and(|(t, sc)| t == &del_term && *sc == del_scope);
-                                if pending_del {
-                                    UiButton::new(("ext-term-del-row", idx), "确认?", p)
-                                        .tone(ButtonTone::Danger)
-                                        .scale(ButtonScale::Sm)
-                                        .tooltip("再次点击确认删除该术语")
-                                        .on_click(cx.listener(move |s, _, w, c| {
-                                            s.ext_delete_custom_term(&del_term, del_scope, w, c);
-                                        }))
-                                        .into_any_element()
-                                } else {
-                                    IconButton::new(
-                                        ("ext-term-del-row", idx),
-                                        "trash",
-                                        format!("删除术语 - {}", del_term),
-                                        p,
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        UiButton::new(("ext-term-insert-row", idx), "插入", p)
+                                            .tone(ButtonTone::Ghost)
+                                            .scale(ButtonScale::Sm)
+                                            .accent(true)
+                                            .tooltip("插入术语胶囊到正文光标处")
+                                            .on_click(cx.listener(move |s, _, w, c| {
+                                                s.ext_insert_term_into_active_doc(
+                                                    &insert_term,
+                                                    w,
+                                                    c,
+                                                );
+                                            })),
                                     )
-                                    .compact()
-                                    .quiet()
-                                    .on_click(cx.listener(move |s, _, _, c| {
-                                        s.ext_host.glossary_delete_confirm =
-                                            Some((del_term.clone(), del_scope));
-                                        c.notify();
-                                    }))
-                                    .into_any_element()
-                                }
-                            }),
-                    ),
-            );
-        }
-    }
+                                    .child(
+                                        IconButton::new(
+                                            ("ext-term-edit-row", idx),
+                                            "edit",
+                                            format!("编辑术语 - {}", edit_term),
+                                            p,
+                                        )
+                                        .compact()
+                                        .quiet()
+                                        .on_click(
+                                            cx.listener(move |s, _, w, c| {
+                                                // Clear any stale document selection so editing an existing
+                                                // glossary entry never overwrites the user's selected text.
+                                                s.ext_host.glossary_apply_selection = None;
+                                                s.ext_host.glossary_target_scope = edit_scope;
+                                                s.ext_host.glossary_editing_original =
+                                                    Some((edit_term.clone(), edit_scope));
+                                                s.ext_host
+                                                    .glossary_term_input
+                                                    .update(c, |st, cx| {
+                                                        st.set_value(edit_term.clone(), w, cx)
+                                                    });
+                                                s.ext_host
+                                                    .glossary_def_input
+                                                    .update(c, |st, cx| {
+                                                        st.set_value(edit_def.clone(), w, cx)
+                                                    });
+                                                c.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child({
+                                        let pending_del = wb
+                                            .ext_host
+                                            .glossary_delete_confirm
+                                            .as_ref()
+                                            .is_some_and(|(t, sc)| {
+                                                t == &del_term && *sc == del_scope
+                                            });
+                                        if pending_del {
+                                            UiButton::new(("ext-term-del-row", idx), "确认?", p)
+                                                .tone(ButtonTone::Danger)
+                                                .scale(ButtonScale::Sm)
+                                                .tooltip("再次点击确认删除该术语")
+                                                .on_click(cx.listener(move |s, _, w, c| {
+                                                    s.ext_delete_custom_term(
+                                                        &del_term, del_scope, w, c,
+                                                    );
+                                                }))
+                                                .into_any_element()
+                                        } else {
+                                            IconButton::new(
+                                                ("ext-term-del-row", idx),
+                                                "trash",
+                                                format!("删除术语 - {}", del_term),
+                                                p,
+                                            )
+                                            .compact()
+                                            .quiet()
+                                            .on_click(cx.listener(move |s, _, _, c| {
+                                                s.ext_host.glossary_delete_confirm =
+                                                    Some((del_term.clone(), del_scope));
+                                                c.notify();
+                                            }))
+                                            .into_any_element()
+                                        }
+                                    }),
+                            ),
+                    );
+                }
+            }
+            list_box
+        });
 
     let body = div()
         .w_full()

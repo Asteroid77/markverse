@@ -566,8 +566,9 @@ impl Writer {
                 cx.notify();
             }
         }
-        // Term capsule pointer hover detection (throttled to ~22Hz to keep pointer movement cheap).
-        if self.uses_prose_canvas()
+        // Term capsule pointer hover detection (throttled to ~22Hz; skipped during button drags).
+        if event.pressed_button.is_none()
+            && self.uses_prose_canvas()
             && self.slash.is_none()
             && self.prose.preedit().is_none()
             && self

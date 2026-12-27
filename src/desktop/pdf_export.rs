@@ -403,8 +403,7 @@ fn find_chromium_binaries() -> Vec<PathBuf> {
     found
 }
 
-#[cfg(test)]
-fn find_chromium_binary() -> Option<PathBuf> {
+pub(in crate::desktop) fn find_chromium_binary() -> Option<PathBuf> {
     find_chromium_binaries().into_iter().next()
 }
 

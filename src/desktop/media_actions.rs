@@ -74,7 +74,7 @@ impl Workbench {
 
     /// Build a live snapshot of [`SecretStore`] incorporating any just-typed Secret Key
     /// so immediate uploads / connection tests always reflect the current UI input.
-    fn effective_secret_store(&self, cx: &App) -> Arc<dyn SecretStore> {
+    pub(in crate::desktop) fn effective_secret_store(&self, cx: &App) -> Arc<dyn SecretStore> {
         let typed = self.s3_secret_key.read(cx).value().trim().to_owned();
         if !typed.is_empty() {
             let mem = MemorySecretStore::new();

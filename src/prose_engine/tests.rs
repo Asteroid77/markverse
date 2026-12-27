@@ -1357,3 +1357,120 @@ fn shift_enter_inserts_hard_break_across_blocks_and_tables() {
     assert_eq!(code.doc().child(1).ty().name(), "paragraph");
     assert_eq!(code.doc().child(1).text_content(), "after code");
 }
+
+#[test]
+fn inline_math_input_rule_roundtrips_verbatim_and_guards_currency() {
+    let type_str = |s: &str| -> ProseEngine {
+        let mut eng = ProseEngine::from_markdown("");
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            eng.insert_text(ch.encode_utf8(&mut buf));
+        }
+        eng
+    };
+
+    // 1. Standard inline math typed char-by-char stays raw(math) and saves verbatim without `\$` escaping.
+    let mut v0 = type_str("前面 $V_0(t)$ 后面");
+    assert_eq!(v0.to_markdown().trim(), "前面 $V_0(t)$ 后面");
+    assert!(
+        format!("{:?}", v0.doc()).contains("raw(\"$V_0(t)$\")"),
+        "{:?}",
+        v0.doc()
+    );
+
+    let mut frac = type_str(r"公式 $V_0 = \frac{E_{\text{fwd}}}{r - g}$ 测试");
+    assert_eq!(
+        frac.to_markdown().trim(),
+        r"公式 $V_0 = \frac{E_{\text{fwd}}}{r - g}$ 测试"
+    );
+
+    // 2. Symmetric spaces inside `$ ... $` and CJK inline math work cleanly.
+    let mut spaced = type_str("简单 $ a + b $ 结束");
+    assert_eq!(spaced.to_markdown().trim(), "简单 $ a + b $ 结束");
+    assert!(
+        format!("{:?}", spaced.doc()).contains("raw(\"$ a + b $\")"),
+        "{:?}",
+        spaced.doc()
+    );
+
+    let mut cjk = type_str("前面 $数学公式$ 后面");
+    assert_eq!(cjk.to_markdown().trim(), "前面 $数学公式$ 后面");
+
+    // 3. Single-commit IME insertion of `$数学公式$` also applies `raw(math)`.
+    let mut ime = ProseEngine::from_markdown("");
+    assert!(ime.insert_text("$数学公式$"));
+    assert_eq!(ime.to_markdown().trim(), "$数学公式$");
+    assert!(
+        format!("{:?}", ime.doc()).contains("raw(\"$数学公式$\")"),
+        "{:?}",
+        ime.doc()
+    );
+
+    // 4. Double-dollar inline math waits for both closing `$` delimiters.
+    let mut dbl = type_str("行内 $$E = mc^2$$ 公式");
+    assert_eq!(dbl.to_markdown().trim(), "行内 $$E = mc^2$$ 公式");
+    assert!(
+        format!("{:?}", dbl.doc()).contains("raw(\"$$E = mc^2$$\")"),
+        "{:?}",
+        dbl.doc()
+    );
+
+    // 5. Currency prices with or without spaces must NOT turn into math.
+    let mut price_spaced = type_str("价格在 $5 and $10 之间");
+    assert!(!format!("{:?}", price_spaced.doc()).contains("raw("));
+    assert_eq!(price_spaced.to_markdown().trim(), "价格在 $5 and $10 之间");
+
+    let mut price_tight = type_str("海力士ADR 从$192附近跌到$143那会");
+    assert!(
+        !format!("{:?}", price_tight.doc()).contains("raw("),
+        "digit after closing $ must unwrap currency false positive: {:?}",
+        price_tight.doc()
+    );
+    assert_eq!(
+        price_tight.to_markdown().trim(),
+        "海力士ADR 从$192附近跌到$143那会"
+    );
+
+    // 6. Currency followed later on the same line by real inline math:
+    //    `$V_0 = 1$` stays verbatim `raw(math)` while the conflicting currency `$150`
+    //    is escaped to `\$150` so reload / KaTeX never mis-pairs `$150 ... $`.
+    let mut mixed = type_str("股价 $150 附近，公式 $V_0 = 1$ 低估");
+    assert!(
+        format!("{:?}", mixed.doc()).contains("raw(\"$V_0 = 1$\")"),
+        "{:?}",
+        mixed.doc()
+    );
+    let mixed_md = mixed.to_markdown();
+    assert_eq!(mixed_md.trim(), r"股价 \$150 附近，公式 $V_0 = 1$ 低估");
+    let mixed_reloaded = ProseEngine::from_markdown(&mixed_md);
+    assert!(
+        format!("{:?}", mixed_reloaded.doc()).contains("raw(\"$V_0 = 1$\")"),
+        "reloaded doc must preserve inline math: {:?}",
+        mixed_reloaded.doc()
+    );
+    assert_eq!(
+        mixed_reloaded.doc().child(0).text_content(),
+        "股价 $150 附近，公式 $V_0 = 1$ 低估"
+    );
+
+    // 7. Bold + inline math preserves both marks.
+    let mut bold_math = ProseEngine::from_markdown("**公式测试**");
+    let pos = 1 + "公式".encode_utf16().count();
+    bold_math.set_text_selection(pos, pos);
+    for ch in " $V_0(t)$ ".chars() {
+        let mut buf = [0u8; 4];
+        bold_math.insert_text(ch.encode_utf8(&mut buf));
+    }
+    let bold_dbg = format!("{:?}", bold_math.doc());
+    assert!(bold_dbg.contains("bold(raw(\"$V_0(t)$\"))"), "{bold_dbg}");
+    assert_eq!(bold_math.to_markdown().trim(), "**公式 $V_0(t)$ 测试**");
+
+    // 8. `toggle_inline_math` handles CJK / non-BMP UTF-16 selection lengths accurately.
+    let mut tog = ProseEngine::from_markdown("计算 数学公式 结束");
+    let start = 1 + "计算 ".encode_utf16().count();
+    let end = start + "数学公式".encode_utf16().count();
+    tog.set_text_selection(start, end);
+    assert!(tog.toggle_inline_math());
+    assert_eq!(tog.selected_text(), "$数学公式$");
+    assert_eq!(tog.to_markdown().trim(), "计算 $数学公式$ 结束");
+}

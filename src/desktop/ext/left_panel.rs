@@ -152,10 +152,11 @@ pub(in crate::desktop) fn render_left_body_and_drawer_sections(
                                     .compact()
                                     .quiet()
                                     .on_click(cx.listener(
-                                        move |s, _, _, c| {
+                                        move |s, _, w, c| {
                                             s.ext_request_delete_drawer(
                                                 del_id.clone(),
                                                 del_title.clone(),
+                                                w,
                                                 c,
                                             );
                                         },

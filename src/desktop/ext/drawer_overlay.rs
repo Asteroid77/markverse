@@ -16,19 +16,20 @@ use gpui_kit::{prelude::*, *};
 pub(in crate::desktop) fn render_drawer_overlay(
     wb: &Workbench,
     viewport: Size<Pixels>,
+    left_rail_safe_x: f32,
     p: Palette,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
     let drawer_id = wb.ext_host.open_drawer_id.clone()?;
     let writer = wb.ext_host.drawer_writer.clone()?;
-    let vw = f32::from(viewport.width).max(640.0);
-    let vh = f32::from(viewport.height).max(320.0);
+    let vw = f32::from(viewport.width).max(280.0);
+    let vh = f32::from(viewport.height).max(240.0);
     let ui = f32::from(wb.prefs.ui_scale);
     let drawer_w = wb.ext_host.effective_drawer_width(vw);
     let expanded_90 = wb.ext_host.drawer_expanded_90;
     let full_col = wb.ext_host.config.drawer_expanded_full_width;
     let is_source = !writer.read(cx).is_prose_mode();
-    let word_count = writer.read(cx).non_whitespace_char_count();
+    let word_count = wb.ext_host.cached_drawer_word_count(&writer, cx);
     let status = wb
         .ext_host
         .drawer_status_text
@@ -112,6 +113,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
             if s.ext_host.drawer_resizing
                 || s.ext_host.drawer_delete_confirm.is_some()
                 || s.ext_host.glossary_modal_open
+                || s.ext_host.chart_modal_open
                 || s.panel.is_some()
                 || s.ext_host
                     .term_popover
@@ -120,13 +122,18 @@ pub(in crate::desktop) fn render_drawer_overlay(
             {
                 return;
             }
-            // Protect the 3px protruding left edge of `#ext-drawer-resize-handle`.
+            // Protect the 3px protruding left edge of `#ext-drawer-resize-handle`, and in
+            // normal (non-90%) width leave clicks on the left sidebar / TOC / drawer rail
+            // unobstructed so switching/adding drawers or dragging the split never flash-closes.
             let mx = f32::from(ev.position.x);
             let my = f32::from(ev.position.y);
             if mx >= sheet_left_x - 6.0 && my >= top_y && my <= sheet_bottom_y {
                 return;
             }
             let was_expanded = s.ext_host.drawer_expanded_90;
+            if !was_expanded && left_rail_safe_x > 1.0 && mx <= left_rail_safe_x {
+                return;
+            }
             if was_expanded {
                 c.stop_propagation();
             }
@@ -214,13 +221,19 @@ pub(in crate::desktop) fn render_drawer_overlay(
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .child(
-                            div()
-                                .mr(px(4.))
-                                .text_size(px((ui - 2.0).max(10.5)))
-                                .text_color(rgb(p.muted))
-                                .child(format!("{word_count} 字 · {status}")),
-                        )
+                        .when(drawer_w >= 440.0 || wb.ext_host.drawer_dirty, |d| {
+                            d.child(
+                                div()
+                                    .mr(px(4.))
+                                    .text_size(px((ui - 2.0).max(10.5)))
+                                    .text_color(rgb(p.muted))
+                                    .child(if drawer_w >= 440.0 {
+                                        format!("{word_count} 字 · {status}")
+                                    } else {
+                                        status.to_string()
+                                    }),
+                            )
+                        })
                         .when(expanded_90, |d| {
                             d.child(
                                 UiButton::new(
@@ -284,10 +297,11 @@ pub(in crate::desktop) fn render_drawer_overlay(
                             IconButton::new("ext-drawer-header-delete", "trash", "删除此抽屉", p)
                                 .compact()
                                 .quiet()
-                                .on_click(cx.listener(move |s, _, _, c| {
+                                .on_click(cx.listener(move |s, _, w, c| {
                                     s.ext_request_delete_drawer(
                                         del_id.clone(),
                                         del_title.clone(),
+                                        w,
                                         c,
                                     );
                                 })),
@@ -371,10 +385,9 @@ pub(in crate::desktop) fn render_drawer_delete_dialog(
         wb.ext_host.drawer_focus.clone(),
         1.0,
         true,
-        move |_, c| {
+        move |w, c| {
             let _ = weak.update(c, |s, c| {
-                s.ext_host.drawer_delete_confirm = None;
-                c.notify();
+                s.ext_cancel_delete_drawer(w, c);
             });
         },
     )
@@ -394,9 +407,8 @@ pub(in crate::desktop) fn render_drawer_delete_dialog(
         UiButton::new("ext-del-drawer-cancel", "取消", p)
             .tone(ButtonTone::Secondary)
             .scale(ButtonScale::Sm)
-            .on_click(cx.listener(|s, _, _, c| {
-                s.ext_host.drawer_delete_confirm = None;
-                c.notify();
+            .on_click(cx.listener(|s, _, w, c| {
+                s.ext_cancel_delete_drawer(w, c);
             })),
     )
     .footer_right(

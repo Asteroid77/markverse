@@ -210,6 +210,11 @@ pub(in crate::desktop) fn render_inline_badge_image(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    if let Some(chart_id) = markverse_ext_knowledge::chart_store::parse_chart_href(&src) {
+        return crate::desktop::ext::chart_card::render_chart_card(
+            writer, &chart_id, &alt, id_seed, None, p, cx,
+        );
+    }
     let is_http = crate::media::cache::is_allowed_remote_url(&src);
     let mut ready_path: Option<std::path::PathBuf> = None;
     let mut remote_state: Option<RemoteImageState> = None;
@@ -314,6 +319,11 @@ pub(in crate::desktop) fn render_image_card(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    if let Some(chart_id) = markverse_ext_knowledge::chart_store::parse_chart_href(&src) {
+        return crate::desktop::ext::chart_card::render_chart_card(
+            writer, &chart_id, &alt, node_pos, delete_pos, p, cx,
+        );
+    }
     let align = node
         .attrs()
         .get("align")

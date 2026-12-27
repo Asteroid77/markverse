@@ -58,6 +58,7 @@ pub(in crate::desktop) fn render_term_popover(
     let effective_w = POPOVER_WIDTH.min((f32::from(viewport.width) - 24.0).max(240.0));
     let place_above = f32::from(anchor.y) > vh * 0.62;
 
+    let pinned = pop.pinned;
     let mut card = div()
         .id("ext-term-popover")
         .occlude()
@@ -72,6 +73,13 @@ pub(in crate::desktop) fn render_term_popover(
         .flex_col()
         .gap(px(8.))
         .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+        .when(pinned, |d| {
+            d.on_mouse_down_out(cx.listener(|s, ev: &MouseDownEvent, _, c| {
+                if ev.button == MouseButton::Left {
+                    s.ext_clear_term_popover(c);
+                }
+            }))
+        })
         .on_hover(cx.listener(|s, hovered: &bool, _, c| {
             s.ext_set_term_popover_hover(*hovered, c);
         }));

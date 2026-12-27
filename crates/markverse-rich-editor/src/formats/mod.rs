@@ -23,7 +23,10 @@ pub use self::{
     html::{DomParser, ParseOptions},
     html_out::{DomSerializer, HtmlFormat, doc_to_html, fragment_to_html},
     json::{JsonFormat, RewrittenContent, rewrite_unknown_content},
-    markdown::{BlockSpan, MarkdownFormat, MarkdownNames},
+    markdown::{
+        BlockSpan, MarkdownFormat, MarkdownNames, find_inline_math_ranges,
+        is_valid_inline_math_body,
+    },
     text::{PlainTextFormat, slice_from_text, slice_to_text},
 };
 use super::model::{Node, Schema};

@@ -3,7 +3,7 @@
 use super::text_element::{StyledSpan, TextBlockElement};
 use crate::desktop::assets::icon;
 use crate::desktop::theme::Palette;
-use crate::desktop::writer::Writer;
+use crate::desktop::writer::{Changed, Writer};
 use crate::rich_editor::model::Node;
 use gpui_kit::{
     component::{
@@ -93,11 +93,12 @@ pub(super) fn collect_inline_spans_with_glossary(
             if let Some(href) = link_href
                 && markverse_ext_knowledge::glossary::parse_term_href(href).is_some()
             {
-                let empty = markverse_ext_knowledge::glossary::GlossaryIndex::default();
                 let resolved = glossary
-                    .unwrap_or(&empty)
-                    .resolve_explicit(s, href)
-                    .is_some_and(|r| r.definition.is_some());
+                    .map(|idx| idx.is_explicit_resolved(s, href))
+                    .unwrap_or_else(|| {
+                        markverse_ext_knowledge::glossary::GlossaryIndex::default()
+                            .is_explicit_resolved(s, href)
+                    });
                 sp.term = Some(if resolved {
                     crate::desktop::ext::TermSpanKind::ExplicitResolved
                 } else {
@@ -122,39 +123,14 @@ pub(super) fn collect_inline_spans_with_glossary(
                 spans.push(open);
                 spans.push(body);
                 spans.push(close);
-            } else if !sp.math && !sp.code && !sp.link && sp.term.is_none() && s.contains('$') {
-                push_spans_with_inline_math(s, sp, &mut spans);
-            } else if auto_highlight
-                && !sp.math
-                && !sp.code
-                && !sp.link
-                && sp.term.is_none()
-                && let Some(idx) = glossary
-                && !idx.is_empty()
-            {
-                let hits = markverse_ext_knowledge::glossary::find_auto_terms(s, &[], idx);
-                if hits.is_empty() {
-                    spans.push(sp);
-                } else {
-                    let mut cursor = 0usize;
-                    for hit in hits {
-                        if hit.byte_range.start > cursor {
-                            let mut before = sp.clone();
-                            before.len = hit.byte_range.start - cursor;
-                            spans.push(before);
-                        }
-                        let mut matched = sp.clone();
-                        matched.len = hit.byte_range.end - hit.byte_range.start;
-                        matched.term = Some(crate::desktop::ext::TermSpanKind::AutoMatched);
-                        spans.push(matched);
-                        cursor = hit.byte_range.end;
-                    }
-                    if cursor < s.len() {
-                        let mut tail = sp;
-                        tail.len = s.len() - cursor;
-                        spans.push(tail);
-                    }
-                }
+            } else if !sp.math && !sp.code && !sp.link && sp.term.is_none() {
+                push_spans_with_inline_math_and_glossary(
+                    s,
+                    sp,
+                    glossary,
+                    auto_highlight,
+                    &mut spans,
+                );
             } else {
                 spans.push(sp);
             }
@@ -195,66 +171,103 @@ pub(super) fn parse_hex_rgb(raw: &str) -> Option<u32> {
     }
 }
 
+fn push_plain_text_with_glossary(
+    s: &str,
+    base: StyledSpan,
+    glossary: Option<&markverse_ext_knowledge::glossary::GlossaryIndex>,
+    auto_highlight: bool,
+    out: &mut Vec<StyledSpan>,
+) {
+    if s.is_empty() {
+        return;
+    }
+    if auto_highlight
+        && let Some(idx) = glossary
+        && !idx.is_empty()
+    {
+        let hits = markverse_ext_knowledge::glossary::find_auto_term_ranges(s, &[], idx);
+        if !hits.is_empty() {
+            let mut cursor = 0usize;
+            for (byte_range, _) in hits {
+                if byte_range.start > cursor {
+                    let mut before = base.clone();
+                    before.len = byte_range.start - cursor;
+                    out.push(before);
+                }
+                let mut matched = base.clone();
+                matched.len = byte_range.end - byte_range.start;
+                matched.term = Some(crate::desktop::ext::TermSpanKind::AutoMatched);
+                out.push(matched);
+                cursor = byte_range.end;
+            }
+            if cursor < s.len() {
+                let mut tail = base;
+                tail.len = s.len() - cursor;
+                out.push(tail);
+            }
+            return;
+        }
+    }
+    let mut full = base;
+    full.len = s.len();
+    out.push(full);
+}
+
+/// Two-stage pipeline for plain text spans: first isolate currency-safe inline `$...$` / `$$...$$`
+/// math ranges using the single canonical Markdown matcher, then apply optional auto-glossary
+/// highlighting ONLY to the non-math prose slices so math symbols are never polluted while
+/// terms sharing a line with formulas or currency literals still highlight cleanly.
+fn push_spans_with_inline_math_and_glossary(
+    s: &str,
+    base: StyledSpan,
+    glossary: Option<&markverse_ext_knowledge::glossary::GlossaryIndex>,
+    auto_highlight: bool,
+    out: &mut Vec<StyledSpan>,
+) {
+    let ranges = crate::rich_editor::formats::find_inline_math_ranges(s);
+    if ranges.is_empty() {
+        push_plain_text_with_glossary(s, base, glossary, auto_highlight, out);
+        return;
+    }
+    let mut cursor = 0usize;
+    for (start, end, dlen) in ranges {
+        if start > cursor {
+            push_plain_text_with_glossary(
+                &s[cursor..start],
+                base.clone(),
+                glossary,
+                auto_highlight,
+                out,
+            );
+        }
+        let inner_len = end.saturating_sub(start + dlen * 2);
+        let mut open = base.clone();
+        open.len = dlen;
+        open.math = true;
+        open.math_delim = true;
+        let mut body = base.clone();
+        body.len = inner_len;
+        body.math = true;
+        let mut close = base.clone();
+        close.len = dlen;
+        close.math = true;
+        close.math_delim = true;
+        out.push(open);
+        out.push(body);
+        out.push(close);
+        cursor = end;
+    }
+    if cursor < s.len() {
+        push_plain_text_with_glossary(&s[cursor..], base, glossary, auto_highlight, out);
+    }
+}
+
 /// Split a plain text span around currency-safe inline `$...$` / `$$...$$` math
 /// expressions so hand-typed or plain-pasted LaTeX renders live without mutating
 /// document bytes.
+#[allow(dead_code)]
 pub(super) fn push_spans_with_inline_math(s: &str, base: StyledSpan, out: &mut Vec<StyledSpan>) {
-    let bytes = s.as_bytes();
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
-            let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'$';
-            let delim = if is_double { "$$" } else { "$" };
-            let dlen = delim.len();
-            let search_from = i + dlen;
-            if let Some(rel_end) = s[search_from..].find(delim) {
-                let inner = &s[search_from..search_from + rel_end];
-                let end_idx = search_from + rel_end + dlen;
-                let next_digit = s
-                    .get(end_idx..)
-                    .and_then(|r| r.chars().next())
-                    .is_some_and(|c| c.is_ascii_digit());
-                let has_tex = inner.contains('\\') || inner.contains('^') || inner.contains('_');
-                let valid = !inner.trim().is_empty()
-                    && (is_double
-                        || (!next_digit
-                            && ((!inner.starts_with(char::is_whitespace)
-                                && !inner.ends_with(char::is_whitespace))
-                                || has_tex)));
-                if valid {
-                    if i > cursor {
-                        let mut before = base.clone();
-                        before.len = i - cursor;
-                        out.push(before);
-                    }
-                    let mut open = base.clone();
-                    open.len = dlen;
-                    open.math = true;
-                    open.math_delim = true;
-                    let mut body = base.clone();
-                    body.len = rel_end;
-                    body.math = true;
-                    let mut close = base.clone();
-                    close.len = dlen;
-                    close.math = true;
-                    close.math_delim = true;
-                    out.push(open);
-                    out.push(body);
-                    out.push(close);
-                    cursor = end_idx;
-                    i = end_idx;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    if cursor < s.len() {
-        let mut tail = base;
-        tail.len = s.len() - cursor;
-        out.push(tail);
-    }
+    push_spans_with_inline_math_and_glossary(s, base, None, false, out);
 }
 
 /// True when an entire paragraph consists solely of a single `$...$` math span
@@ -321,14 +334,32 @@ pub(super) fn split_wrappable_prose(s: &str) -> Vec<&str> {
     out
 }
 
+#[derive(Clone)]
+enum InlineMathTokenAction {
+    Drawer {
+        id: String,
+        title: String,
+    },
+    Term {
+        resolved: markverse_ext_knowledge::glossary::ResolvedTerm,
+        prose_range: Option<std::ops::Range<usize>>,
+        hover_key: String,
+    },
+    Link {
+        href: String,
+    },
+}
+
 /// Render an unfocused paragraph containing inline `$...$` math spans as a
-/// live-rendered prose + 2D math flow. Clicking focuses the paragraph for editing.
+/// live-rendered prose + 2D math flow. Clicking focuses the paragraph for editing,
+/// while inline `drawer:` triggers, `term:` capsules, and links remain directly interactive.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_inline_math_paragraph(
     writer: &Writer,
     text: &str,
     runs_spec: &[StyledSpan],
     node_pos: usize,
+    content_start: usize,
     font_size: Pixels,
     line_height: Pixels,
     base_weight: FontWeight,
@@ -347,7 +378,6 @@ pub(super) fn render_inline_math_paragraph(
     let fs_f32 = f32::from(font_size);
 
     let selected = writer.prose.is_block_selected(node_pos);
-    let content_start = node_pos + 1;
     let content_u16_len = text.encode_utf16().count();
     let content_end = content_start + content_u16_len;
 
@@ -377,6 +407,7 @@ pub(super) fn render_inline_math_paragraph(
 
     let mut lines: Vec<Vec<AnyElement>> = vec![Vec::new()];
     let mut off = 0usize;
+    let mut u16_off = 0usize;
     let mut i = 0usize;
     while i < runs_spec.len() {
         let sp = &runs_spec[i];
@@ -387,6 +418,7 @@ pub(super) fn render_inline_math_paragraph(
                 i += 1;
             }
             let raw_math = &text[math_start..off];
+            u16_off += raw_math.encode_utf16().count();
             let ink = sp
                 .color_override
                 .map(|c| rgb(c).into())
@@ -431,10 +463,53 @@ pub(super) fn render_inline_math_paragraph(
         }
 
         let slice_start = off;
+        let slice_u16_start = u16_off;
         let end = (off + sp.len).min(text.len());
         let slice = &text[off..end];
         off = end;
+        u16_off += slice.encode_utf16().count();
         i += 1;
+
+        let span_action: Option<InlineMathTokenAction> = if sp.link {
+            let pm_pos = content_start + slice_u16_start;
+            writer
+                .prose
+                .link_info_at(pm_pos)
+                .and_then(|(_, _, label, href)| {
+                    if let Some(drawer_id) =
+                        markverse_ext_knowledge::drawer_store::parse_drawer_href(&href)
+                    {
+                        Some(InlineMathTokenAction::Drawer {
+                            id: drawer_id,
+                            title: label,
+                        })
+                    } else if !href.trim().is_empty()
+                        && !href.to_ascii_lowercase().starts_with("javascript:")
+                    {
+                        Some(InlineMathTokenAction::Link { href })
+                    } else {
+                        None
+                    }
+                })
+        } else if sp.term.is_some() {
+            let pm_pos = content_start + slice_u16_start;
+            crate::desktop::ext::host::resolve_term_at_pos(
+                &writer.prose,
+                pm_pos,
+                &writer.ext_glossary,
+                writer.ext_auto_highlight_glossary,
+            )
+            .map(|(resolved, prose_range)| {
+                let hover_key = format!("{}:{:?}", resolved.term, resolved.definition);
+                InlineMathTokenAction::Term {
+                    resolved,
+                    prose_range,
+                    hover_key,
+                }
+            })
+        } else {
+            None
+        };
 
         let mut part_start = slice_start;
         for (li, part) in slice.split('\n').enumerate() {
@@ -485,8 +560,10 @@ pub(super) fn render_inline_math_paragraph(
                 segments.push((&text[cursor..part_end], None));
             }
 
+            let mut tok_seq = 0usize;
             for (seg_str, search_hit) in segments {
                 for tok in split_wrappable_prose(seg_str) {
+                    tok_seq += 1;
                     let mut el = div()
                         .flex_shrink_0()
                         .font_family(if sp.code {
@@ -562,8 +639,118 @@ pub(super) fn render_inline_math_paragraph(
                             ..rgb(bg).into()
                         });
                     }
+                    let token_el: AnyElement = match &span_action {
+                        Some(InlineMathTokenAction::Drawer { id, title }) => {
+                            let elem_id = node_pos
+                                .wrapping_mul(131071)
+                                .wrapping_add(part_start.wrapping_mul(67))
+                                .wrapping_add(tok_seq);
+                            let drawer_id = id.clone();
+                            let drawer_title = title.clone();
+                            el.id(("inline-math-drawer", elem_id))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    c.stop_propagation();
+                                    s.prose_overlay_dirty = true;
+                                    c.emit(Changed::OpenDrawerLink {
+                                        id: drawer_id.clone(),
+                                        title: drawer_title.clone(),
+                                    });
+                                    s.changed(w, c);
+                                }))
+                                .child(tok.to_owned())
+                                .into_any_element()
+                        }
+                        Some(InlineMathTokenAction::Term {
+                            resolved,
+                            prose_range,
+                            hover_key,
+                        }) => {
+                            let elem_id = node_pos
+                                .wrapping_mul(131071)
+                                .wrapping_add(part_start.wrapping_mul(67))
+                                .wrapping_add(tok_seq);
+                            let click_resolved = resolved.clone();
+                            let click_range = prose_range.clone();
+                            let move_resolved = resolved.clone();
+                            let move_range = prose_range.clone();
+                            let move_key = hover_key.clone();
+                            let leave_key = hover_key.clone();
+                            el.id(("inline-math-term", elem_id))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, ev: &MouseDownEvent, w, c| {
+                                        c.stop_propagation();
+                                        s.prose_overlay_dirty = true;
+                                        c.emit(Changed::ClickTerm(crate::desktop::ext::TermHit {
+                                            resolved: click_resolved.clone(),
+                                            prose_range: click_range.clone(),
+                                            anchor: ev.position,
+                                        }));
+                                        s.changed(w, c);
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(move |s, ev: &MouseMoveEvent, _, c| {
+                                    c.stop_propagation();
+                                    if s.ext_last_hovered_term.as_deref() != Some(move_key.as_str())
+                                    {
+                                        s.ext_last_hovered_term = Some(move_key.clone());
+                                        c.emit(Changed::HoverTerm(Some(
+                                            crate::desktop::ext::TermHit {
+                                                resolved: move_resolved.clone(),
+                                                prose_range: move_range.clone(),
+                                                anchor: ev.position,
+                                            },
+                                        )));
+                                    }
+                                }))
+                                .on_hover(cx.listener(move |s, hovered: &bool, _, c| {
+                                    if !*hovered
+                                        && s.ext_last_hovered_term.as_deref()
+                                            == Some(leave_key.as_str())
+                                    {
+                                        s.ext_last_hovered_term = None;
+                                        c.emit(Changed::HoverTerm(None));
+                                    }
+                                }))
+                                .child(tok.to_owned())
+                                .into_any_element()
+                        }
+                        Some(InlineMathTokenAction::Link { href }) => {
+                            let elem_id = node_pos
+                                .wrapping_mul(131071)
+                                .wrapping_add(part_start.wrapping_mul(67))
+                                .wrapping_add(tok_seq);
+                            let target_href = href.clone();
+                            el.id(("inline-math-link", elem_id))
+                                .when(writer.read_only, |d| d.cursor_pointer())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, ev: &MouseDownEvent, _, c| {
+                                        if s.read_only
+                                            || ev.modifiers.control
+                                            || ev.modifiers.platform
+                                        {
+                                            c.stop_propagation();
+                                            if target_href.starts_with("https://")
+                                                || target_href.starts_with("http://")
+                                            {
+                                                c.open_url(&target_href);
+                                            } else {
+                                                c.emit(Changed::OpenTarget(target_href.clone()));
+                                            }
+                                        }
+                                    }),
+                                )
+                                .child(tok.to_owned())
+                                .into_any_element()
+                        }
+                        None => el.child(tok.to_owned()).into_any_element(),
+                    };
                     if let Some(cur) = lines.last_mut() {
-                        cur.push(el.child(tok.to_owned()).into_any_element());
+                        cur.push(token_el);
                     }
                 }
             }
@@ -598,6 +785,102 @@ pub(super) fn render_inline_math_paragraph(
         box_el = box_el.child(row);
     }
     box_el.into_any_element()
+}
+
+/// Compact 2D live preview strip shown directly underneath a paragraph or heading
+/// containing inline `$...$` math while the user's caret is inside that block.
+/// Disappears automatically once focus leaves the block and full inline 2D rendering takes over.
+pub(super) fn render_inline_math_live_preview(
+    text: &str,
+    runs_spec: &[StyledSpan],
+    node_pos: usize,
+    font_size: Pixels,
+    prose_size: f32,
+    p: Palette,
+    cx: &App,
+) -> Option<AnyElement> {
+    let mut formulas: Vec<(usize, &str)> = Vec::new();
+    let mut off = 0usize;
+    let mut i = 0usize;
+    while i < runs_spec.len() {
+        if runs_spec[i].math {
+            let start = off;
+            while i < runs_spec.len() && runs_spec[i].math {
+                off = (off + runs_spec[i].len).min(text.len());
+                i += 1;
+            }
+            let raw = &text[start..off];
+            if !raw.trim().is_empty() {
+                formulas.push((start, raw));
+            }
+        } else {
+            off = (off + runs_spec[i].len).min(text.len());
+            i += 1;
+        }
+    }
+    if formulas.is_empty() {
+        return None;
+    }
+
+    let preview_fs = (f32::from(font_size) * 0.94).clamp(12.5, 22.0);
+    let label_fs = (prose_size * 0.72).clamp(10.5, 12.5);
+    let ink: Hsla = rgb(p.prose_ink()).into();
+    let sep_color = Hsla {
+        a: 0.48,
+        ..rgb(p.edge).into()
+    };
+
+    let mut strip = div()
+        .id(("inline-math-live-strip", node_pos))
+        .w_full()
+        .mt(px(4.))
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(Hsla {
+            a: if p.dark { 0.45 } else { 0.62 },
+            ..rgb(p.rail).into()
+        })
+        .border_1()
+        .border_color(Hsla {
+            a: 0.48,
+            ..rgb(p.edge).into()
+        })
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.))
+        .gap_y(px(4.))
+        .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(label_fs))
+                .text_color(rgb(p.muted))
+                .child("公式预览"),
+        );
+
+    for (idx, (math_start, raw_math)) in formulas.into_iter().enumerate() {
+        if idx > 0 {
+            strip = strip.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(1.))
+                    .h(px((preview_fs * 0.88).max(11.)))
+                    .bg(sep_color),
+            );
+        }
+        let scroll_id = node_pos
+            .wrapping_mul(10007)
+            .wrapping_add(math_start)
+            .wrapping_add(0x51a7_0000);
+        strip = strip.child(crate::desktop::math_preview::render_inline_math(
+            scroll_id, raw_math, preview_fs, ink, cx,
+        ));
+    }
+
+    Some(strip.into_any_element())
 }
 
 /// Unified LaTeX editor card used for both `$$ ... $$` math blocks and
@@ -896,4 +1179,72 @@ pub(super) fn trim_leading_spans(text: &mut String, spans: &mut Vec<StyledSpan>,
         }
     }
     *spans = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_inline_spans_with_glossary;
+    use markverse_ext_knowledge::glossary::{GlossaryIndex, TermEntry, TermScope};
+
+    #[test]
+    fn inline_math_and_auto_glossary_pipeline_preserves_both_without_polluting_math() {
+        let idx = GlossaryIndex::build(
+            Vec::new(),
+            vec![
+                TermEntry {
+                    id: Some("pe".into()),
+                    term: "PE".into(),
+                    definition: "市盈率".into(),
+                    scope: TermScope::Workspace,
+                },
+                TermEntry {
+                    id: None,
+                    term: "自由现金流".into(),
+                    definition: "FCF".into(),
+                    scope: TermScope::Workspace,
+                },
+            ],
+            Vec::new(),
+        );
+
+        // Unmarked plain text containing both `$PE$` (math) and `自由现金流` / `PE` (prose terms).
+        let eng = crate::prose_engine::ProseEngine::from_markdown(
+            "按动态公式 \\$PE\\$ 计算，结合 PE 与自由现金流验证",
+        );
+        let para = eng.doc().child(0);
+        let (text, spans) = collect_inline_spans_with_glossary(para, Some(&idx), true);
+
+        let mut off = 0usize;
+        let mut saw_math_pe = false;
+        let mut saw_term_pe = false;
+        let mut saw_term_fcf = false;
+        for sp in &spans {
+            let slice = &text[off..off + sp.len];
+            off += sp.len;
+            if sp.math && slice == "PE" {
+                saw_math_pe = true;
+                assert!(
+                    sp.term.is_none(),
+                    "math body must never be highlighted as term"
+                );
+            }
+            if sp.term == Some(crate::desktop::ext::TermSpanKind::AutoMatched) && slice == "PE" {
+                saw_term_pe = true;
+                assert!(!sp.math);
+            }
+            if sp.term == Some(crate::desktop::ext::TermSpanKind::AutoMatched)
+                && slice == "自由现金流"
+            {
+                saw_term_fcf = true;
+                assert!(!sp.math);
+            }
+        }
+        assert_eq!(off, text.len());
+        assert!(saw_math_pe, "expected inline math body PE: {text:?}");
+        assert!(saw_term_pe, "expected auto-highlighted prose PE: {text:?}");
+        assert!(
+            saw_term_fcf,
+            "expected auto-highlighted prose 自由现金流: {text:?}"
+        );
+    }
 }

@@ -80,12 +80,16 @@ pub(in crate::desktop) fn render_grid_return_to_card_bar(
         .gap(px(8.))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(px(meta_size))
                 .text_color(rgb(p.muted))
                 .child(format!("窄屏横向表格 · {col_count}列 × {data_rows}行")),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                 .child(
                     UiButton::new(("ext-tbl-to-card", my_table_id), "卡片视图", p)
@@ -139,13 +143,18 @@ pub(in crate::desktop) fn render_stacked_prose_table(
     let col_count = header_row.child_count();
     let data_row_count = row_count.saturating_sub(1);
 
-    let headers: Vec<String> = (0..col_count)
-        .map(|c| normalize_header_label(&header_row.child(c).text_content(), c))
+    let col_specs: Vec<(SharedString, TableFieldLayout)> = (0..col_count)
+        .map(|c| {
+            let label = normalize_header_label(&header_row.child(c).text_content(), c);
+            let layout = field_layout_for_header(avail_col, &label);
+            (SharedString::from(label), layout)
+        })
         .collect();
-    let header_0 = headers
+    let header_0 = col_specs
         .first()
-        .cloned()
-        .unwrap_or_else(|| "项目".to_owned());
+        .map(|(lbl, _)| lbl.as_ref())
+        .unwrap_or("项目")
+        .to_owned();
 
     let r0_start = node_pos + 1;
     let r0_end = r0_start + header_row.node_size();
@@ -173,6 +182,7 @@ pub(in crate::desktop) fn render_stacked_prose_table(
 
     // ── Top control bar (low visual weight author UiButton ghost actions) ──
     let mut top_actions = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(2.))
@@ -198,7 +208,18 @@ pub(in crate::desktop) fn render_stacked_prose_table(
                 "展开并原地编辑表头列名"
             })
             .on_click(cx.listener(move |s, _, _, c| {
-                if !s.ext_table_edit_header.remove(&my_table_id) {
+                if show_header_editor {
+                    s.ext_table_edit_header.remove(&my_table_id);
+                    // If the caret is still inside row 0 (`sel_in_header`), move it into row 1
+                    // so the header editor actually collapses immediately.
+                    let cur_sel = s.prose.selection();
+                    if s.caret_placed && cur_sel.from() < r0_end && cur_sel.to() >= r0_start {
+                        if !s.prose.focus_block(r0_end) {
+                            s.caret_placed = false;
+                        }
+                        s.prose_overlay_dirty = true;
+                    }
+                } else {
                     s.ext_table_edit_header.insert(my_table_id);
                 }
                 c.notify();
@@ -232,15 +253,25 @@ pub(in crate::desktop) fn render_stacked_prose_table(
         .gap(px(8.))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .min_w_0()
-                .truncate()
                 .text_size(px(caption_size))
                 .text_color(rgb(p.muted))
-                .child(icon("list").with_size(px(11.5)))
-                .child(format!("卡片视图 · {col_count}列 × {data_row_count}行")),
+                .child(icon("list").with_size(px(11.5)).flex_shrink_0())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(if avail_col < 320.0 {
+                            format!("{col_count}列 × {data_row_count}行")
+                        } else {
+                            format!("卡片视图 · {col_count}列 × {data_row_count}行")
+                        }),
+                ),
         )
         .child(top_actions);
 
@@ -270,6 +301,7 @@ pub(in crate::desktop) fn render_stacked_prose_table(
     // ── Optional live editable header row (row 0) ──
     if show_header_editor {
         let mut hdr_box = div()
+            .relative()
             .w_full()
             .border_t_1()
             .border_color(rgb(p.edge))
@@ -419,11 +451,11 @@ pub(in crate::desktop) fn render_stacked_prose_table(
                 );
             } else {
                 // Card Body Field: 2-column key-value row or 1-column vertical stack
-                let label = headers
-                    .get(c_idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("列 {}", c_idx + 1));
-                let layout_mode = field_layout_for_header(avail_col, &label);
+                let (label, layout_mode) = col_specs.get(c_idx).cloned().unwrap_or_else(|| {
+                    let fallback = format!("列 {}", c_idx + 1);
+                    let mode = field_layout_for_header(avail_col, &fallback);
+                    (SharedString::from(fallback), mode)
+                });
                 let is_last_field = c_idx + 1 == row.child_count();
 
                 let field_el = match layout_mode {
@@ -498,13 +530,18 @@ pub(in crate::desktop) fn render_stacked_preview_table(
     let header_row = node.child(0);
     let col_count = header_row.child_count();
     let data_row_count = row_count.saturating_sub(1);
-    let headers: Vec<String> = (0..col_count)
-        .map(|c| normalize_header_label(&header_row.child(c).text_content(), c))
+    let col_specs: Vec<(SharedString, TableFieldLayout)> = (0..col_count)
+        .map(|c| {
+            let label = normalize_header_label(&header_row.child(c).text_content(), c);
+            let layout = field_layout_for_header(avail_col, &label);
+            (SharedString::from(label), layout)
+        })
         .collect();
-    let header_0 = headers
+    let header_0 = col_specs
         .first()
-        .cloned()
-        .unwrap_or_else(|| "项目".to_owned());
+        .map(|(lbl, _)| lbl.as_ref())
+        .unwrap_or("项目")
+        .to_owned();
 
     let hairline = Hsla {
         a: if p.dark { 0.42 } else { 0.48 },
@@ -573,11 +610,11 @@ pub(in crate::desktop) fn render_stacked_preview_table(
                         ),
                 );
             } else {
-                let label = headers
-                    .get(c_idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("列 {}", c_idx + 1));
-                let layout_mode = field_layout_for_header(avail_col, &label);
+                let (label, layout_mode) = col_specs.get(c_idx).cloned().unwrap_or_else(|| {
+                    let fallback = format!("列 {}", c_idx + 1);
+                    let mode = field_layout_for_header(avail_col, &fallback);
+                    (SharedString::from(fallback), mode)
+                });
                 let row_el = match layout_mode {
                     TableFieldLayout::TwoColumnKv => div()
                         .w_full()

@@ -4,6 +4,9 @@
 //! capsules live inside this isolated module so upstream MarkVerse files only carry
 //! whisper-thin single-line seams.
 
+pub(crate) mod chart_card;
+pub(crate) mod chart_modal;
+pub(crate) mod chart_preview;
 pub(crate) mod drawer_overlay;
 pub(crate) mod glossary_modal;
 pub(crate) mod host;

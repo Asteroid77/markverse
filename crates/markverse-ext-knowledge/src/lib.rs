@@ -3,6 +3,7 @@
 //! 2. Glossary term capsules (`[term](term:...)`, `*[term]: def`, workspace & global custom terms).
 //! 3. Pure-CSS CSP-safe HTML export enhancement.
 
+pub mod chart_store;
 pub mod config;
 pub mod drawer_store;
 pub mod export_ext;

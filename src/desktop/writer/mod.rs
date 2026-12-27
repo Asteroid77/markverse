@@ -154,6 +154,13 @@ pub enum Changed {
         title: String,
     },
     CreateTermFromSelection,
+    PickChart,
+    EditChart {
+        id: String,
+        node_pos: usize,
+        delete_pos: Option<usize>,
+    },
+    ChartNotice(String),
 }
 impl EventEmitter<Changed> for Writer {}
 
@@ -316,6 +323,10 @@ pub struct Writer {
     pub(in crate::desktop) ext_container_width_hint: Option<f32>,
     pub(in crate::desktop) ext_table_force_grid: std::collections::HashSet<usize>,
     pub(in crate::desktop) ext_table_edit_header: std::collections::HashSet<usize>,
+    pub(in crate::desktop) ext_doc_path: Option<std::path::PathBuf>,
+    pub(in crate::desktop) ext_workspace_root: Option<std::path::PathBuf>,
+    pub(in crate::desktop) ext_charts:
+        std::sync::Arc<markverse_ext_knowledge::chart_store::ChartIndex>,
     pub(in crate::desktop) ext_last_hovered_term: Option<String>,
     pub(in crate::desktop) ext_last_term_probe_at: Option<std::time::Instant>,
     _blink: Task<()>,
@@ -469,6 +480,11 @@ impl Writer {
             ext_container_width_hint: None,
             ext_table_force_grid: std::collections::HashSet::new(),
             ext_table_edit_header: std::collections::HashSet::new(),
+            ext_doc_path: None,
+            ext_workspace_root: None,
+            ext_charts: std::sync::Arc::new(
+                markverse_ext_knowledge::chart_store::ChartIndex::default(),
+            ),
             ext_last_hovered_term: None,
             ext_last_term_probe_at: None,
             _blink: blink,

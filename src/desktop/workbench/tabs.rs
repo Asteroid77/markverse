@@ -175,6 +175,19 @@ impl Workbench {
                     s.ext_open_glossary_modal_for_selection(w, c);
                     return;
                 }
+                crate::desktop::writer::Changed::PickChart => {
+                    s.ext_open_chart_modal_for_insert(false, w, c);
+                    return;
+                }
+                crate::desktop::writer::Changed::EditChart { id, delete_pos, .. } => {
+                    s.ext_open_chart_modal_for_edit(id, *delete_pos, false, w, c);
+                    return;
+                }
+                crate::desktop::writer::Changed::ChartNotice(msg) => {
+                    s.notice = Some(msg.clone());
+                    c.notify();
+                    return;
+                }
                 crate::desktop::writer::Changed::Selection => {
                     if s.search_open {
                         s.capture_search_scope(true, c);
@@ -185,6 +198,7 @@ impl Workbench {
                     return;
                 }
                 crate::desktop::writer::Changed::Text => {
+                    s.ext_clear_term_popover(c);
                     s.ext_schedule_doc_glossary_refresh(c);
                     if s.active_writer().is_some_and(|w| !w.read(c).read_only)
                         && s.panel.is_none()
@@ -496,8 +510,11 @@ impl Workbench {
         }
         let removed_id = self.tabs[index].id;
         self.panel = None;
+        // Flush any dirty drawer belonging to the closed tab BEFORE removing it from `tabs`.
+        if self.active == index {
+            let _ = self.ext_flush_drawer_now(c);
+        }
         self.tabs.remove(index);
-        self.ext_on_tab_closed(removed_id, c);
         self.session_changed();
         if self.tabs.is_empty() {
             self.active = 0;
@@ -506,14 +523,15 @@ impl Workbench {
             self.sync_writer_bubble_suppression(false, c);
             self.toc_narrow_open = false;
             self.toc_hover = false;
-            self.focus_writer(w, c);
         } else {
             if index < self.active {
                 self.active -= 1
             }
             self.active = self.active.min(self.tabs.len() - 1);
-            self.focus_writer(w, c);
         }
+        // Sync ext context AFTER `self.active` points to the true remaining active tab.
+        self.ext_on_tab_closed(removed_id, c);
+        self.focus_writer(w, c);
         self.sync_graph_active_doc(c);
         c.notify();
     }

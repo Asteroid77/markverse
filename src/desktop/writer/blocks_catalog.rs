@@ -11,7 +11,7 @@ pub struct BlockEntry {
     pub suffix: &'static str,
 }
 
-pub const BLOCKS: [BlockEntry; 15] = [
+pub const BLOCKS: [BlockEntry; 16] = [
     BlockEntry {
         group: "基础块",
         icon: "paragraph",
@@ -176,16 +176,26 @@ pub const BLOCKS: [BlockEntry; 15] = [
         icon: "diagram",
         title: "Mermaid 图表",
         description: "流程图、时序图、状态图、类图等原生矢量图表",
-        keywords: "mermaid 图表 流程图 时序图 状态图 类图 diagram flowchart sequence state chart",
+        keywords: "mermaid 图表 流程图 时序图 状态图 类图 diagram flowchart sequence state",
         hint: "mmd",
         prefix: "```mermaid\n",
         suffix: "\n```",
+    },
+    BlockEntry {
+        group: "插入",
+        icon: "graph",
+        title: "交互图表",
+        description: "选择本地 HTML 图表归档到 .markverse/charts/ 并以 ![标题](chart:id) 嵌入",
+        keywords: "交互图表 图表 chart html echarts 研报图 k线",
+        hint: "chart:",
+        prefix: "![图表](chart:",
+        suffix: ")",
     },
 ];
 
 /// Display order for the grouped `/` Slash Menu (Pinned AI -> Style -> Lists -> Insert),
 /// preserving `BLOCKS` indices and top Style muscle-memory positions.
-pub(super) const SLASH_ORDER: [usize; 15] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 13, 14, 10, 9];
+pub(super) const SLASH_ORDER: [usize; 16] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 15, 7, 13, 14, 10, 9];
 
 pub fn localized_block_group(index: usize, lang: crate::preferences::UiLanguage) -> &'static str {
     let t = crate::i18n::t(lang);
