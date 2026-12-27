@@ -774,7 +774,14 @@ impl<'a> Reader<'a> {
         match node {
             mdast::Node::Text(t) => self.text_with_highlights(node, &t.value, marks, out),
             mdast::Node::Html(h) => {
-                if self.has_node(&n.image)
+                if self.has_node(&n.hard_break)
+                    && is_html_br(&h.value)
+                    && let Ok(br) =
+                        self.schema
+                            .node(&n.hard_break, None, Fragment::empty(), marks.to_vec())
+                {
+                    out.push(br);
+                } else if self.has_node(&n.image)
                     && let Some(attrs) = parse_html_image(&h.value)
                     && let Ok(img) =
                         self.schema
@@ -979,6 +986,17 @@ fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
 
 /// Parse standard GitHub / MarkText / Typora HTML image blocks such as
 /// `<p align="center"><img src="..." alt="..." width="480" /></p>` or `<img src="..." />`.
+/// Match bare inline HTML line-break tags (`<br>`, `<br/>`, `<br />`, case-insensitive).
+fn is_html_br(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('<') && trimmed.ends_with('>')) {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    let inner = inner.strip_suffix('/').map(str::trim).unwrap_or(inner);
+    inner.eq_ignore_ascii_case("br")
+}
+
 fn parse_html_image(html: &str) -> Option<Attrs> {
     let trimmed = html.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -1099,7 +1117,7 @@ impl Writer<'_> {
             format!(
                 "{} {}",
                 "#".repeat(level as usize),
-                self.inline(node.content())
+                self.inline_with_opts(node.content(), true)
             )
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
@@ -2023,5 +2041,28 @@ mod tests {
         // Directly verify helper edge cases where byte index 5 falls mid-character.
         assert!(parse_open_span_style("<!--注-->").is_none());
         assert!(parse_open_span_style("<中文标签>").is_none());
+    }
+
+    #[test]
+    fn table_and_heading_br_round_trips_as_hard_break() {
+        let schema = crate::tables::test_util::schema();
+        let f = MarkdownFormat::default();
+
+        // Table cell `<br>` / `<br/>` / `<br />` parses back into `hardBreak` and re-serializes cleanly.
+        let table_md = "| H1 | H2 |\n| --- | --- |\n| line1<br>line2 | a<br />b |\n";
+        let doc = f.parse(&schema, table_md).unwrap();
+        let out = f.serialize(&doc).unwrap();
+        assert!(out.contains("line1<br>line2"), "{out}");
+        assert!(out.contains("a<br>b"), "{out}");
+        let doc2 = f.parse(&schema, &out).unwrap();
+        assert!(doc2.eq(&doc), "table <br> did not round-trip: {out}");
+
+        // Heading with `<br>` parses as `hardBreak` and stays on a single ATX heading line.
+        let heading_md = "## Title<br>Subtitle\n";
+        let hdoc = f.parse(&schema, heading_md).unwrap();
+        let hout = f.serialize(&hdoc).unwrap();
+        assert_eq!(hout.trim(), "## Title<br>Subtitle");
+        let hdoc2 = f.parse(&schema, &hout).unwrap();
+        assert!(hdoc2.eq(&hdoc), "heading <br> did not round-trip: {hout}");
     }
 }

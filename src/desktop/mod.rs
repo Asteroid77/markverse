@@ -1201,6 +1201,7 @@ mod shortcut_tests {
             "backspace",
             "delete",
             "enter",
+            "shift-enter",
             "tab",
             "shift-tab",
             "escape",
