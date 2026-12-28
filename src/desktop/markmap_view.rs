@@ -388,6 +388,15 @@ impl MarkmapView {
     }
 
     fn toggle_fold(&mut self, node_id: u64) {
+        // Anchor-pin the clicked node's current layout position so folding/unfolding
+        // never makes the node or its fold dot jump away from the user's cursor.
+        let old_pos = self
+            .layout
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| (n.x, n.y + n.h * 0.5));
+
         // Clear global depth cap when user manually toggles an individual branch.
         if self.max_depth.is_some() {
             let currently_collapsed: Vec<u64> = self
@@ -404,6 +413,17 @@ impl MarkmapView {
             self.collapsed.insert(node_id);
         }
         self.rebuild_layout();
+
+        if let Some((old_x, old_y)) = old_pos
+            && let Some(new_node) = self.layout.nodes.iter().find(|n| n.id == node_id)
+        {
+            let new_x = new_node.x;
+            let new_y = new_node.y + new_node.h * 0.5;
+            self.pan = point(
+                self.pan.x + px((old_x - new_x) * self.zoom),
+                self.pan.y + px((old_y - new_y) * self.zoom),
+            );
+        }
     }
 
     fn set_depth_limit(&mut self, depth: Option<u8>) {
