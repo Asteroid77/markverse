@@ -3094,12 +3094,12 @@ impl Workbench {
         let line = source[..safe_head].bytes().filter(|&b| b == b'\n').count() + 1;
 
         let mindmap_active = self.mindmap_open;
-        let mm_tip = match self.prefs.language {
-            crate::preferences::UiLanguage::ZhCn => "思维导图视图 (Markmap)",
-            crate::preferences::UiLanguage::ZhTw => "心智圖檢視 (Markmap)",
-            crate::preferences::UiLanguage::Ja => "マインドマップ表示 (Markmap)",
-            crate::preferences::UiLanguage::Ko => "마인드맵 보기 (Markmap)",
-            crate::preferences::UiLanguage::En => "Mindmap View (Markmap)",
+        let (mm_label, mm_tip) = match self.prefs.language {
+            crate::preferences::UiLanguage::ZhCn => ("导图", "思维导图视图 (Markmap)"),
+            crate::preferences::UiLanguage::ZhTw => ("心智圖", "心智圖檢視 (Markmap)"),
+            crate::preferences::UiLanguage::Ja => ("マップ", "マインドマップ表示 (Markmap)"),
+            crate::preferences::UiLanguage::Ko => ("맵", "마인드맵 보기 (Markmap)"),
+            crate::preferences::UiLanguage::En => ("Mindmap", "Mindmap View (Markmap)"),
         };
         let sep = || {
             div()
@@ -3155,7 +3155,7 @@ impl Workbench {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(icon("diagram").with_size(px(12.5)))
-                                    .child("Markmap"),
+                                    .child(mm_label),
                             )
                             .on_click(cx.listener(|s, _, w, c| {
                                 s.toggle_mindmap_view(w, c);
