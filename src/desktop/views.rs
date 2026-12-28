@@ -4616,6 +4616,7 @@ impl Render for Workbench {
                                     })
                                     .when(
                                         !self.prefs.toc_in_sidebar
+                                            && !self.mindmap_open
                                             && has_headings
                                             && !self.focus_mode
                                             && !wide_toc_open
