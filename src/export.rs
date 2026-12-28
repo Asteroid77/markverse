@@ -426,7 +426,24 @@ pub fn to_html_with_options(
     let mut active_footnote: Option<(String, String)> = None;
 
     let parser_opts = markdown::options() | Options::ENABLE_FOOTNOTES;
-    for event in Parser::new_ext(source, parser_opts) {
+    // Coalesce adjacent `Event::Text` chunks (pulldown_cmark splits text at every backslash
+    // escape such as `\<kbd>1212\</kbd>` or `\$\$121\$\$` emitted by the visual editor).
+    let mut coalesced: Vec<Event<'_>> = Vec::new();
+    for ev in Parser::new_ext(source, parser_opts) {
+        if let Event::Text(next) = ev {
+            if let Some(Event::Text(prev)) = coalesced.last_mut() {
+                let mut combined = String::with_capacity(prev.len() + next.len());
+                combined.push_str(prev);
+                combined.push_str(&next);
+                *prev = pulldown_cmark::CowStr::Boxed(combined.into_boxed_str());
+                continue;
+            }
+            coalesced.push(Event::Text(next));
+        } else {
+            coalesced.push(ev);
+        }
+    }
+    for event in coalesced {
         if in_metadata_block {
             if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
                 in_metadata_block = false;
@@ -2597,5 +2614,36 @@ mod tests {
         assert!(!article.contains("alert(1)"));
         assert!(!article.contains("<script"));
         assert!(!article.contains("</script>"));
+    }
+
+    #[test]
+    fn export_renders_escaped_kbd_and_display_math_from_visual_editor() {
+        let md = r"按 \<kbd\>Ctrl\</kbd\> + \<kbd\>Enter\</kbd\> 发送
+
+\$\$121\$\$
+
+$$R_n(x) = \frac{f^{(n+1)}(\xi)}{(n+1)!} \prod_{i=0}^{n}(x - x_i)$$";
+        let html = to_html("KbdMath", md, ExportTheme::default());
+        let article = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
+        assert!(
+            article.contains("<kbd>Ctrl</kbd>") && article.contains("<kbd>Enter</kbd>"),
+            "escaped <kbd> from visual editor must render as keycaps: {article}"
+        );
+        assert!(
+            !article.contains("&lt;kbd&gt;"),
+            "escaped <kbd> should not leak as raw text: {article}"
+        );
+        assert!(
+            article.contains("<mn>121</mn>") && !article.contains("$$121$$"),
+            "escaped $$121$$ must render as MathML: {article}"
+        );
+        assert!(
+            article.contains("<mo stretchy=\"false\">(</mo>"),
+            "ordinary parentheses must not stretch to neighboring fraction height: {article}"
+        );
+        assert!(
+            article.contains("<munderover><mo>∏</mo>"),
+            "product operator limits must stack above/below: {article}"
+        );
     }
 }
