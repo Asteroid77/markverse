@@ -509,7 +509,7 @@ impl Render for MarkmapView {
         let fp = p.floating();
         let mp = markmap_palette_from(p);
         let s = strings(self.language);
-        let is_empty = self.layout.nodes.len() <= 1;
+        let is_empty = self.layout.total_nodes <= 1;
 
         let bounds_probe_cell = self.viewport_bounds.clone();
         let effective_layout = self.layout.with_node_offsets(&self.node_offsets);
