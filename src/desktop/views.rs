@@ -3996,6 +3996,7 @@ impl Render for Workbench {
         let toc_inner_w = self.toc_width.clamp(toc_min_w, toc_max_w);
         let wide_canvas = target_canvas_w >= toc_inner_w + 620.0;
         let wide_toc_open = !self.prefs.toc_in_sidebar
+            && !self.mindmap_open
             && has_headings
             && !self.focus_mode
             && wide_canvas
@@ -4014,6 +4015,7 @@ impl Render for Workbench {
             .max(0.0)
         };
         let peek_open = !self.prefs.toc_in_sidebar
+            && !self.mindmap_open
             && has_headings
             && !self.focus_mode
             && !wide_toc_open
