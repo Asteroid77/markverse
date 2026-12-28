@@ -1,0 +1,59 @@
+name: Build Windows (Fork)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Show Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Run core tests on Windows
+        run: |
+          cargo test --locked -p markverse-rich-editor
+          cargo test --locked -p markverse-ext-knowledge
+          cargo test --locked --no-default-features
+
+      - name: Build and bundle Windows release
+        shell: pwsh
+        run: |
+          scripts/bundle-windows.ps1 -Release
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $ver = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $shortSha = git rev-parse --short HEAD
+          Copy-Item build/MarkVerse-windows.zip "dist/MarkVerse-v$ver-$shortSha-windows-x64-portable.zip" -Force
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $defaultIscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
+          }
+          if ($iscc) {
+            & $iscc "/DAppVersion=$ver" "/DOutputBaseFilename=MarkVerse-v$ver-$shortSha-windows-x64-setup" "scripts/windows-installer.iss"
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Host "::warning::Inno Setup (ISCC.exe) not found; skipping installer .exe"
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: markverse-windows-x64
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error

@@ -392,7 +392,9 @@ impl Workbench {
         self.sync_writer_bubble_suppression(false, c);
         self.matches.clear();
         self.search_options.clear_scope();
-        self.focus_writer(w, c);
+        if !self.ext_focus_overlay_if_open(w, c) {
+            self.focus_writer(w, c);
+        }
         c.notify();
     }
     pub(in crate::desktop) fn request_close(

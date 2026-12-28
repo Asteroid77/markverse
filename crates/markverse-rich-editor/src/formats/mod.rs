@@ -11,6 +11,7 @@
 //! tells whether a schema survives a round trip and
 //! [`MarkdownFormat::losses`] lists what a given document would lose.
 
+mod cjk_emphasis;
 mod html;
 mod html_out;
 mod json;
@@ -20,6 +21,7 @@ mod text;
 use std::fmt;
 
 pub use self::{
+    cjk_emphasis::{CjkEmphasisPreprocess, preprocess_cjk_emphasis},
     html::{DomParser, ParseOptions},
     html_out::{DomSerializer, HtmlFormat, doc_to_html, fragment_to_html},
     json::{JsonFormat, RewrittenContent, rewrite_unknown_content},

@@ -10,12 +10,15 @@
 //! is written as a pipe table; any other is written as its HTML, which
 //! reads back as it was.
 
-use std::{cell::Cell, collections::BTreeSet};
+use std::{borrow::Cow, cell::Cell, collections::BTreeSet, ops::Range};
 
 use markdown::mdast;
 use serde_json::Value;
 
-use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions};
+use super::{
+    CjkEmphasisPreprocess, DocFormat, DomParser, DomSerializer, FormatError, ParseOptions,
+    preprocess_cjk_emphasis,
+};
 use crate::{
     mdast_tree::{Mdast, plain_text},
     model::{Attrs, Fragment, Mark, Node, Schema},
@@ -219,7 +222,9 @@ impl MarkdownFormat {
         schema: &Schema,
         input: &str,
     ) -> Result<(Node, Vec<BlockSpan>), FormatError> {
-        let root = markdown::to_mdast(input, &parse_options())
+        let cjk_prep = preprocess_cjk_emphasis(input);
+        let parse_src = cjk_prep.as_ref().map_or(input, |p| p.text.as_str());
+        let root = markdown::to_mdast(parse_src, &parse_options())
             .map(Mdast)
             .map_err(|e| FormatError::Markdown(e.to_string()))?;
         let children = root.children().map(Vec::as_slice).unwrap_or(&[]);
@@ -228,6 +233,7 @@ impl MarkdownFormat {
             names: &self.names,
             depth: Cell::new(1),
             source: input,
+            cjk_prep: cjk_prep.as_ref(),
             definitions: collect_definitions(children),
         };
         let mut blocks = Vec::new();
@@ -236,9 +242,11 @@ impl MarkdownFormat {
             let before = blocks.len();
             reader.block(node, &mut blocks)?;
             if let Some(position) = node.position() {
+                let raw_range = position.start.offset..position.end.offset;
+                let range = reader.map_range(raw_range);
                 spans.push(BlockSpan {
                     nodes: blocks.len() - before,
-                    range: position.start.offset..position.end.offset,
+                    range,
                 });
             }
         }
@@ -307,7 +315,11 @@ fn is_escaped_at(bytes: &[u8], idx: usize) -> bool {
 
 /// Find the byte offset (relative to `search_from`) of the next `$` or `$$` run whose
 /// exact delimiter length matches `is_double` (matching CommonMark/mdast `math_text`).
-fn find_closing_math_delim(s: &str, search_from: usize, is_double: bool) -> Option<usize> {
+pub(super) fn find_closing_math_delim(
+    s: &str,
+    search_from: usize,
+    is_double: bool,
+) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut j = search_from;
     while j < bytes.len() {
@@ -428,8 +440,10 @@ struct Reader<'a> {
     /// How many `blocks` / `inlines` are being read around the current
     /// node ([`MAX_DEPTH`]).
     depth: Cell<usize>,
-    /// The source read, for constructs kept as their text.
+    /// The original source read, for constructs kept as their text.
     source: &'a str,
+    /// Optional CJK emphasis sentinel map when `source` was preprocessed before parsing.
+    cjk_prep: Option<&'a CjkEmphasisPreprocess>,
     /// Link definitions, for reference links' URLs.
     definitions: std::collections::HashMap<String, (String, Option<String>)>,
 }
@@ -467,10 +481,27 @@ impl<'a> Reader<'a> {
         self.node(&self.names.paragraph, Attrs::new(), inline)
     }
 
+    fn map_offset(&self, offset: usize) -> usize {
+        self.cjk_prep.map_or(offset, |prep| prep.map_offset(offset))
+    }
+
+    fn map_range(&self, range: Range<usize>) -> Range<usize> {
+        match self.cjk_prep {
+            Some(prep) => prep.map_range(range),
+            None => range,
+        }
+    }
+
+    fn strip_sentinel<'b>(&self, text: &'b str) -> Cow<'b, str> {
+        self.cjk_prep
+            .map_or(Cow::Borrowed(text), |prep| prep.strip(text))
+    }
+
     /// The source a node was read from.
     fn slice(&self, node: &mdast::Node) -> Option<&'a str> {
         let position = node.position()?;
-        self.source.get(position.start.offset..position.end.offset)
+        let range = self.map_range(position.start.offset..position.end.offset);
+        self.source.get(range)
     }
 
     /// A block kept as its source: a code block marked `raw` with `kind`,
@@ -504,6 +535,8 @@ impl<'a> Reader<'a> {
         marks: &[Mark],
         out: &mut Vec<Node>,
     ) {
+        let clean = self.strip_sentinel(value);
+        let value = clean.as_ref();
         let n = self.names;
         if !value.contains("==")
             || self.schema.mark_type(&n.highlight).is_none()
@@ -572,8 +605,7 @@ impl<'a> Reader<'a> {
                     {
                         attrs.insert("meta".into(), Value::from(meta.as_str()));
                     }
-                    if let Some(pos) = &c.position
-                        && let Some(slice) = self.source.get(pos.start.offset..pos.end.offset)
+                    if let Some(slice) = self.slice(node)
                         && slice.trim_start().starts_with('~')
                     {
                         attrs.insert("fence".into(), Value::from("~"));
@@ -592,9 +624,7 @@ impl<'a> Reader<'a> {
                 let (name, attrs) = if l.ordered {
                     let mut attrs = Attrs::new();
                     attrs.insert(n.list_start.clone(), Value::from(l.start.unwrap_or(1)));
-                    if let Some(pos) = &l.position
-                        && let Some(slice) = self.source.get(pos.start.offset..pos.end.offset)
-                    {
+                    if let Some(slice) = self.slice(node) {
                         let after_digits = slice
                             .trim_start()
                             .trim_start_matches(|ch: char| ch.is_ascii_digit());
@@ -605,9 +635,7 @@ impl<'a> Reader<'a> {
                     (&n.ordered_list, attrs)
                 } else {
                     let mut attrs = Attrs::new();
-                    if let Some(pos) = &l.position
-                        && let Some(slice) = self.source.get(pos.start.offset..pos.end.offset)
-                    {
+                    if let Some(slice) = self.slice(node) {
                         match slice.trim_start().chars().next() {
                             Some('*') => {
                                 attrs.insert("marker".into(), Value::from("*"));
@@ -794,10 +822,11 @@ impl<'a> Reader<'a> {
     }
 
     fn text(&self, text: &str, marks: Vec<Mark>) -> Vec<Node> {
-        if text.is_empty() {
+        let clean = self.strip_sentinel(text);
+        if clean.is_empty() {
             Vec::new()
         } else {
-            vec![self.schema.text(text, marks)]
+            vec![self.schema.text(clean.as_ref(), marks)]
         }
     }
 
@@ -892,7 +921,7 @@ impl<'a> Reader<'a> {
                     .map_or_else(|| format!("${}$", m.value), str::to_owned);
                 let next = node
                     .position()
-                    .and_then(|p| self.source.get(p.end.offset..))
+                    .and_then(|p| self.source.get(self.map_offset(p.end.offset)..))
                     .and_then(|rest| rest.chars().next());
                 let is_double =
                     source.starts_with("$$") && source.ends_with("$$") && source.len() >= 5;
@@ -975,7 +1004,8 @@ impl<'a> Reader<'a> {
             mdast::Node::Image(i) => {
                 let mut attrs = Attrs::new();
                 attrs.insert("src".into(), Value::from(i.url.as_str()));
-                attrs.insert("alt".into(), Value::from(i.alt.as_str()));
+                let alt = self.strip_sentinel(&i.alt);
+                attrs.insert("alt".into(), Value::from(alt.as_ref()));
                 attrs.insert(
                     "title".into(),
                     i.title.as_deref().map_or(Value::Null, Value::from),
@@ -985,7 +1015,7 @@ impl<'a> Reader<'a> {
                     .node(&n.image, Some(attrs), Fragment::empty(), marks.to_vec())
                 {
                     Ok(node) if self.has_node(&n.image) => out.push(node),
-                    _ => out.extend(self.text(&i.alt, marks.to_vec())),
+                    _ => out.extend(self.text(alt.as_ref(), marks.to_vec())),
                 }
             }
             other => match other.children() {

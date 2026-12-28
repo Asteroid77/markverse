@@ -28,7 +28,7 @@ use preedit::PreeditSaved;
 
 use crate::rich_editor::{
     commands::BoxCommand,
-    extensions::{ExtensionManager, kit, redo, undo},
+    extensions::{Extension, ExtensionManager, kit, link, redo, undo},
     formats::{DocFormat, MarkdownFormat, MarkdownNames},
     model::{Fragment, Node, Schema},
     state::{
@@ -37,6 +37,31 @@ use crate::rich_editor::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+/// Single-source URI validator for interactive link creation/editing across
+/// both visual (ProseMirror) and source modes. Matches `starter::marks::link`:
+/// blocks `javascript:`, `vbscript:`, `data:` (including whitespace/control-char
+/// obfuscations) while permitting standard web protocols, relative paths,
+/// `#anchors`, and app-defined custom URI schemes.
+pub fn is_allowed_link_href(href: &str) -> bool {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0', '<', '>']) || trimmed.len() > 8192
+    {
+        return false;
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !link::is_link_whitespace(*c))
+        .collect();
+    if compact.is_empty() {
+        return false;
+    }
+    !["javascript:", "vbscript:", "data:"].iter().any(|scheme| {
+        compact
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
+}
 
 /// Live ProseMirror document session shared between a tab and its GPUI canvas.
 pub struct ProseEngine {
@@ -50,6 +75,9 @@ pub struct ProseEngine {
     preedit_saved: Option<PreeditSaved>,
     last_op_was_delete: bool,
     auto_pairs: bool,
+    /// Optional app-registered custom URI schemes that link a non-empty selection on paste
+    /// (e.g. `["drawer"]`), injected by host extensions so the editor kernel stays agnostic.
+    paste_link_schemes: Vec<String>,
     /// The source the document was last read from, by top-level block.
     baseline: Baseline,
     /// The source used CRLF line endings; written back with them.
@@ -61,12 +89,22 @@ pub struct ProseEngine {
 impl ProseEngine {
     /// Build a new editor session initialized from GFM Markdown `source`.
     pub fn from_markdown(source: &str) -> Self {
+        let link_uri_policy = Extension::new("appLinkUriPolicy").add_plugins(|_| {
+            let mut opts = link::LinkOptions::default();
+            opts.autolink = false;
+            opts.link_on_paste = false;
+            opts.open_on_click = false;
+            opts.enable_click_selection = false;
+            opts.is_allowed_uri = Some(Arc::new(is_allowed_link_href));
+            link::link(opts)
+        });
         let extensions = vec![
             kit::core_keymap(),
             kit::starter_kit().configure(json!({ "typography": false })),
             kit::table_kit().configure(json!({
                 "table": { "allowCrossCellTextSelection": true }
             })),
+            link_uri_policy,
         ];
         let manager = Arc::new(
             ExtensionManager::new(extensions).expect("MarkVerse ProseMirror schema is valid"),
@@ -86,6 +124,7 @@ impl ProseEngine {
             preedit_saved: None,
             last_op_was_delete: false,
             auto_pairs: false,
+            paste_link_schemes: Vec::new(),
             baseline: Baseline::default(),
             crlf: false,
             load_error: None,
@@ -142,6 +181,35 @@ impl ProseEngine {
 
     pub fn load_error(&self) -> Option<&str> {
         self.load_error.as_deref()
+    }
+
+    /// Configure custom URI schemes (without trailing `:`) that turn a non-empty
+    /// selection into a link when pasted over it.
+    pub fn set_paste_link_schemes(&mut self, schemes: &[&str]) {
+        self.paste_link_schemes = schemes
+            .iter()
+            .map(|s| s.trim().trim_end_matches(':').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+
+    pub fn has_paste_link_schemes(&self) -> bool {
+        !self.paste_link_schemes.is_empty()
+    }
+
+    pub(super) fn matches_paste_link_scheme(&self, trimmed: &str) -> bool {
+        if self.paste_link_schemes.is_empty() || !is_allowed_link_href(trimmed) {
+            return false;
+        }
+        let Some((scheme, rest)) = trimmed.split_once(':') else {
+            return false;
+        };
+        let rest = rest.trim();
+        !rest.is_empty()
+            && self
+                .paste_link_schemes
+                .iter()
+                .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
     }
 
     pub fn schema(&self) -> &Schema {

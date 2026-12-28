@@ -2,7 +2,7 @@
 //! glossary index cache, term hover/pin popover, custom glossary modal, and sidecar charts.
 
 use super::TermHit;
-use crate::desktop::workbench::Workbench;
+use crate::desktop::workbench::{EntryTarget, Workbench};
 use crate::desktop::writer::{COLUMN_FULL_SENTINEL, Changed, Writer};
 use gpui_kit::{
     component::input::{InputEvent, InputState},
@@ -21,8 +21,8 @@ use markverse_ext_knowledge::{
     },
     drawer_store::{
         DrawerMeta, create_drawer, create_drawer_with_id, delete_drawer, generate_drawer_id,
-        list_drawers, migrate_doc_drawers, normalize_drawer_title, read_drawer_content,
-        rename_drawer, save_drawer_content,
+        list_drawers, migrate_doc_drawers, normalize_drawer_title, parse_drawer_href,
+        read_drawer_content, rename_drawer, save_drawer_content,
     },
     glossary::{
         GlossaryIndex, ResolvedTerm, TermEntry, TermScope, delete_term_from_file,
@@ -819,6 +819,7 @@ impl Workbench {
             let needs_update = {
                 let r = tab.writer.read(cx);
                 changed
+                    || !r.prose.has_paste_link_schemes()
                     || r.ext_auto_highlight_glossary != auto
                     || !Arc::ptr_eq(&r.ext_glossary, &idx)
                     || !Arc::ptr_eq(&r.ext_charts, &charts)
@@ -832,6 +833,7 @@ impl Workbench {
                     w.ext_auto_highlight_glossary = auto;
                     w.ext_doc_path = tab_doc;
                     w.ext_workspace_root = ws_root.clone();
+                    w.prose.set_paste_link_schemes(&["drawer"]);
                     c.notify();
                 });
             }
@@ -846,6 +848,7 @@ impl Workbench {
             let needs_update = {
                 let r = dw.read(cx);
                 changed
+                    || !r.prose.has_paste_link_schemes()
                     || r.ext_auto_highlight_glossary != auto
                     || !Arc::ptr_eq(&r.ext_glossary, &idx)
                     || !Arc::ptr_eq(&r.ext_charts, &charts)
@@ -1138,6 +1141,7 @@ impl Workbench {
             wr.ext_doc_path = main_doc_path;
             wr.ext_workspace_root = main_ws_root;
             wr.ext_charts = charts;
+            wr.prose.set_paste_link_schemes(&["drawer"]);
         });
 
         let initial_rev = writer.read(cx).editor.document.revision();
@@ -1161,6 +1165,19 @@ impl Workbench {
             }
             Changed::OpenDrawerLink { id, title } => {
                 wb.ext_open_or_create_drawer_by_id(id, title, w, c);
+            }
+            Changed::Link => {
+                if let Some(id) = wb.ext_host.open_drawer_id.clone() {
+                    wb.open_link_for(EntryTarget::Overlay(id), w, c);
+                }
+            }
+            Changed::Code(index) => {
+                if let Some(id) = wb.ext_host.open_drawer_id.clone() {
+                    wb.open_code_for(*index, EntryTarget::Overlay(id), w, c);
+                }
+            }
+            Changed::OpenTarget(target) => {
+                wb.open_link_target(target, w, c);
             }
             Changed::CreateTermFromSelection => {
                 wb.ext_open_glossary_modal_for_selection_from(true, w, c);
@@ -2365,6 +2382,84 @@ impl Workbench {
         }
     }
 
+    /// Resolve a workbench overlay target token back to the live drawer `Writer` if still open.
+    pub(in crate::desktop) fn ext_overlay_writer_by_id(&self, id: &str) -> Option<Entity<Writer>> {
+        if self.ext_host.open_drawer_id.as_deref() == Some(id) {
+            self.ext_host.drawer_writer.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Return `Some(EntryTarget::Overlay(id))` if focus currently sits inside the open drawer.
+    pub(in crate::desktop) fn ext_focused_overlay_target(
+        &self,
+        w: &Window,
+        cx: &App,
+    ) -> Option<EntryTarget> {
+        let dw = self.ext_host.drawer_writer.as_ref()?;
+        if dw.focus_handle(cx).contains_focused(w, cx) {
+            self.ext_host
+                .open_drawer_id
+                .clone()
+                .map(EntryTarget::Overlay)
+        } else {
+            None
+        }
+    }
+
+    /// Restore focus to the open drawer editor after dismissing a higher-z workbench panel.
+    pub(in crate::desktop) fn ext_focus_overlay_if_open(
+        &self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(dw) = self.ext_host.drawer_writer.clone() {
+            dw.update(cx, |wr, c| wr.focus(w, c));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle extension-owned link targets (`drawer:<id>` / `term:...`) dispatched from
+    /// MarkVerse's generic `open_link_target`. Returns `true` when handled.
+    pub(in crate::desktop) fn ext_try_open_link_target(
+        &mut self,
+        trimmed: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(drawer_id) = parse_drawer_href(trimmed) {
+            let title = self
+                .ext_host
+                .drawers
+                .iter()
+                .find(|d| d.id == drawer_id)
+                .map(|d| d.title.clone())
+                .unwrap_or_else(|| drawer_id.clone());
+            self.ext_open_or_create_drawer_by_id(&drawer_id, &title, w, cx);
+            return true;
+        }
+        if parse_term_href(trimmed).is_some() {
+            let from_drawer = self.ext_focused_overlay_target(w, cx).is_some();
+            let prefill = self
+                .ext_target_writer(from_drawer)
+                .and_then(|wr| wr.read(cx).prose.active_link_info().map(|(_, _, l, _)| l))
+                .map(|label| {
+                    if let Some(resolved) = self.ext_host.glossary.resolve_explicit(&label, trimmed)
+                    {
+                        (resolved.term, resolved.definition, resolved.scope)
+                    } else {
+                        (label, None, TermScope::Document)
+                    }
+                });
+            self.ext_open_glossary_modal_from(prefill, None, from_drawer, w, cx);
+            return true;
+        }
+        false
+    }
+
     fn ext_apply_term_link_to_writer(
         &mut self,
         from_drawer: bool,
@@ -2380,32 +2475,30 @@ impl Workbench {
         if entity.read(cx).read_only {
             return Err("当前文档为只读预览，请切换编辑态后再插入或标记术语");
         }
-        entity.update(cx, |wr, c| {
+        let applied = entity.update(cx, |wr, c| {
             if wr.is_prose_mode() {
-                if let Some(r) = range {
-                    wr.prose.set_text_selection(r.start, r.end);
-                    if wr.prose.selected_text() != label {
-                        let start = r.start;
-                        wr.prose.insert_text(label);
-                        let end = start + label.encode_utf16().count();
-                        wr.prose.set_text_selection(start, end);
+                let target_range = match range {
+                    Some(r) => r,
+                    None => {
+                        let sel = wr.prose.selection();
+                        sel.from()..sel.to()
                     }
-                } else {
-                    let sel = wr.prose.selection();
-                    let start = sel.from();
-                    wr.prose.insert_text(label);
-                    let end = start + label.encode_utf16().count();
-                    wr.prose.set_text_selection(start, end);
+                };
+                if !wr.prose.apply_link(target_range, label, href) {
+                    return false;
                 }
-                wr.prose
-                    .run_command("setLink", serde_json::json!({ "href": href }));
                 wr.after_prose_edit(w, c);
+                true
             } else {
                 let snippet = format!("[{label}]({href})");
                 let _ = wr.editor.insert(&snippet);
                 wr.changed(w, c);
+                true
             }
         });
+        if !applied {
+            return Err("应用术语链接失败：链接地址或目标选区无效");
+        }
         Ok(())
     }
 
@@ -3086,6 +3179,11 @@ impl Workbench {
         {
             self.ext_clear_term_popover(cx);
             return true;
+        }
+        // Workbench panels (Lightbox, Link editor, Code language picker, Settings, etc.)
+        // render above the floating drawer sheet, so Esc / dismiss must close them first.
+        if self.panel.is_some() {
+            return false;
         }
         if self.ext_host.open_drawer_id.is_some() {
             if self.ext_host.drawer_expanded_90 {

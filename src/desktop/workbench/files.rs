@@ -1309,6 +1309,9 @@ accent = "#88c0d0"
         if trimmed.is_empty() {
             return;
         }
+        if self.ext_try_open_link_target(trimmed, w, c) {
+            return;
+        }
         // External web / mailto links open in the OS default browser.
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://")

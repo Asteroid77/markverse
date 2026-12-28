@@ -229,6 +229,35 @@ impl ProseEngine {
                 tr.remove_stored_mark_type(&code_ty);
             }
         }
+        // When replacing a non-empty selection that lies completely inside a single link
+        // (e.g. selecting the whole `[Old Title](drawer:id)` or its trailing characters
+        // and typing/IME-committing replacement text), preserve the link mark instead of
+        // letting `inclusive: false` drop the link off the replacement text.
+        // Collapsed typing at the end of a link (`from == to`) still exits cleanly.
+        if from < to
+            && !text.trim().is_empty()
+            && !self.in_code_block()
+            && self.state.stored_marks().is_none()
+            && let Some((link_start, link_end, _, _)) = self.link_info_at(from)
+            && link_start <= from
+            && to <= link_end
+        {
+            let mut preserved: Option<Vec<crate::rich_editor::model::Mark>> = None;
+            self.state
+                .doc()
+                .nodes_between(from, to, &mut |node, _, _, _| {
+                    if node.is_text() {
+                        preserved = Some(node.marks().to_vec());
+                        return false;
+                    }
+                    true
+                });
+            if let Some(marks) = preserved {
+                let node = self.state.schema().text(text, marks);
+                tr.replace_selection_with(node, false);
+                return self.apply(tr);
+            }
+        }
         tr.insert_text(text, None, None);
         self.apply(tr)
     }

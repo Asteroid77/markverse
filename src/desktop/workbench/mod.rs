@@ -86,6 +86,12 @@ impl TabState {
         writer.has_unsynced_prose() || writer.editor.document.source() != self.saved.as_ref()
     }
 }
+/// Identifies which editor instance owns a floating link/code popover.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::desktop) enum EntryTarget {
+    Tab(usize),
+    Overlay(String),
+}
 #[derive(Clone, PartialEq)]
 pub(in crate::desktop) enum Panel {
     Appearance,
@@ -113,13 +119,13 @@ pub(in crate::desktop) enum Panel {
         revision: u64,
     },
     Link {
-        tab: usize,
+        target: EntryTarget,
         revision: u64,
         range: Range<usize>,
         existing: bool,
     },
     Code {
-        tab: usize,
+        target: EntryTarget,
         revision: u64,
         index: usize,
     },

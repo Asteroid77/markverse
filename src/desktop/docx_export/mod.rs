@@ -865,16 +865,23 @@ impl<'a> DocxBuilder<'a> {
         opts.insert(Options::ENABLE_MATH);
         opts.insert(Options::ENABLE_FOOTNOTES);
 
-        let parser = Parser::new_ext(clean, opts);
+        let cjk_prep = crate::rich_editor::formats::preprocess_cjk_emphasis(clean);
+        let parse_src = cjk_prep.as_ref().map_or(clean, |p| p.text.as_str());
+        let parser = Parser::new_ext(parse_src, opts);
         for ev in parser {
             match ev {
                 Event::Start(tag) => self.start_tag(tag),
                 Event::End(tag) => self.end_tag(tag),
                 Event::Text(text) => {
+                    let text_clean = cjk_prep
+                        .as_ref()
+                        .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
+                            p.strip(&text)
+                        });
                     if self.in_code_block {
-                        self.code_buf.push_str(&text);
+                        self.code_buf.push_str(&text_clean);
                     } else {
-                        self.push_text_with_highlights(&text);
+                        self.push_text_with_highlights(&text_clean);
                     }
                 }
                 Event::Code(code) => {

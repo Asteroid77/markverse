@@ -54,8 +54,11 @@ pub(crate) fn open_chart_interactive(html_path: &Path, dark: bool) -> Result<(),
 
     #[cfg(target_os = "windows")]
     let fallback = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", &url]);
+        c.args(["/C", "start", "", &url])
+            .creation_flags(CREATE_NO_WINDOW);
         c
     };
 

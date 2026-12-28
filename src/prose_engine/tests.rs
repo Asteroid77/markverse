@@ -1474,3 +1474,182 @@ fn inline_math_input_rule_roundtrips_verbatim_and_guards_currency() {
     assert_eq!(tog.selected_text(), "$数学公式$");
     assert_eq!(tog.to_markdown().trim(), "计算 $数学公式$ 结束");
 }
+
+#[test]
+fn cjk_bold_adjacent_to_punctuation_roundtrips_and_projects_cleanly() {
+    // 1. Two CJK-quoted bold spans on one line without spaces before `**「`.
+    let src = "同一条产业链上的企业要把**「同领域同行」**（如五个存储标的）与**「跨领域高共振企业」**（如英伟达）分开看待：\n\n第二段保持原样。\n";
+    let mut eng = ProseEngine::from_markdown(src);
+    let p0_text = eng.doc().child(0).text_content();
+    assert!(!p0_text.contains("**"), "literal stars leaked: {p0_text}");
+    assert_eq!(
+        eng.to_markdown(),
+        src,
+        "unedited CJK bold must stay byte-identical"
+    );
+
+    // 2. Ctrl+B on CJK-quoted text saves cleanly and reopens as bold (no literal `**`).
+    let mut ed = ProseEngine::from_markdown("要把「同领域同行」分开看待");
+    assert!(ed.set_text_selection(3, 10));
+    assert!(ed.run_command("toggleBold", serde_json::Value::Null));
+    let saved = ed.to_markdown();
+    assert_eq!(saved.trim(), "要把**「同领域同行」**分开看待");
+    let reopened = ProseEngine::from_markdown(&saved);
+    assert_eq!(reopened.doc().text_content(), "要把「同领域同行」分开看待");
+    assert!(
+        format!("{:?}", reopened.doc()).contains("bold(\"「同领域同行」\")"),
+        "{:?}",
+        reopened.doc()
+    );
+
+    // 3. Auto-pair typing `**「同领域同行」**` survives save + reopen without breaking.
+    let mut ty = ProseEngine::from_markdown("要把");
+    ty.set_auto_pairs(true);
+    assert!(ty.set_text_selection(3, 3));
+    for s in ["*", "*", "「同领域同行」"] {
+        assert!(ty.insert_text(s));
+    }
+    assert!(ty.move_horizontal(true, false));
+    assert!(ty.insert_text("分开"));
+    let ty_saved = ty.to_markdown();
+    assert_eq!(ty_saved.trim(), "要把**「同领域同行」**分开");
+    let ty_reopened = ProseEngine::from_markdown(&ty_saved);
+    assert!(!ty_reopened.doc().text_content().contains("**"));
+
+    // 4. Source mode `Syntax::parse` and HTML export also parse CJK punctuation bold cleanly.
+    let syntax = crate::markdown::Syntax::parse(src);
+    let bold_slices: Vec<&str> = syntax
+        .inlines
+        .iter()
+        .filter(|i| i.style.bold)
+        .map(|i| &src[i.body.clone()])
+        .collect();
+    assert_eq!(bold_slices, vec!["「同领域同行」", "「跨领域高共振企业」"]);
+
+    let html = crate::export::to_html(
+        "cjk-bold",
+        "对**供给准入门槛（壁垒）**与**高点盈利均值回归风险（周期位置）**的定价：",
+        crate::export::ExportTheme::default(),
+    );
+    assert!(
+        html.contains("<strong>供给准入门槛（壁垒）</strong>")
+            && html.contains("<strong>高点盈利均值回归风险（周期位置）</strong>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn drawer_and_term_links_edit_attach_paste_and_inline_replace_cleanly() {
+    // 1. Editing an existing `[旧标题](drawer:camp-seasonal)` via `apply_link` preserves
+    //    `drawer:camp-seasonal` atomically (single undo step, no InputRule mangling).
+    let src = "[季节性规律：中美差异、两类机构配置与淡季例外边界](drawer:camp-seasonal)\n";
+    let mut eng = ProseEngine::from_markdown(src);
+    assert!(eng.set_text_selection(2, 2));
+    let (start, end, old_label, href) = eng.active_link_info().expect("active drawer link");
+    assert_eq!(
+        old_label,
+        "季节性规律：中美差异、两类机构配置与淡季例外边界"
+    );
+    assert_eq!(href, "drawer:camp-seasonal");
+
+    assert!(eng.apply_link(start..end, "季节性规律", &href));
+    assert_eq!(
+        eng.to_markdown().trim(),
+        "[季节性规律](drawer:camp-seasonal)"
+    );
+    let (s2, e2, new_label, new_href) = eng.link_info_at(start).expect("drawer link kept");
+    assert_eq!(new_label, "季节性规律");
+    assert_eq!(new_href, "drawer:camp-seasonal");
+    assert_eq!((s2, e2), (1, 6));
+
+    // Single undo reverts both the label change and link atomically.
+    assert!(eng.undo());
+    assert_eq!(eng.to_markdown(), src);
+
+    // Titles starting with `1. ` never fire list InputRules and round-trip with `drawer:` intact.
+    assert!(eng.apply_link(start..end, "1. 季节性规律", &href));
+    assert_eq!(eng.doc().child(0).ty().name(), "paragraph");
+    let numbered_md = eng.to_markdown();
+    let reopened_numbered = ProseEngine::from_markdown(&numbered_md);
+    assert_eq!(reopened_numbered.doc().text_content(), "1. 季节性规律");
+    assert_eq!(
+        reopened_numbered.link_info_at(2).map(|(_, _, l, h)| (l, h)),
+        Some((
+            "1. 季节性规律".to_owned(),
+            "drawer:camp-seasonal".to_owned()
+        ))
+    );
+
+    // 2. Attaching a plain line to `drawer:` or `term:` via `apply_link` and `setLink` succeeds,
+    //    while unsafe script/data schemes are rejected without mutating text.
+    let mut plain = ProseEngine::from_markdown("季节性规律\n");
+    assert!(!plain.apply_link(1..6, "被篡改", "javascript:alert(1)"));
+    assert!(!plain.apply_link(1..6, "被篡改", "java\tscript:alert(1)"));
+    assert!(!plain.apply_link(1..6, "被篡改", "vbscript:msgbox(1)"));
+    assert!(!plain.apply_link(1..6, "被篡改", "data:text/html,<script>"));
+    assert_eq!(plain.to_markdown().trim(), "季节性规律");
+
+    assert!(plain.apply_link(1..6, "季节性规律", "drawer:camp-seasonal"));
+    assert_eq!(
+        plain.to_markdown().trim(),
+        "[季节性规律](drawer:camp-seasonal)"
+    );
+
+    let mut term_doc = ProseEngine::from_markdown("观察 PE 估值\n");
+    assert!(term_doc.apply_link(4..6, "PE", "term:pe"));
+    assert_eq!(term_doc.to_markdown().trim(), "观察 [PE](term:pe) 估值");
+    let mut term_lookup = ProseEngine::from_markdown("观察 `CapEx` 吞噬率\n");
+    assert!(term_lookup.apply_link(4..9, "CapEx", "term:"));
+    assert_eq!(
+        term_lookup.to_markdown().trim(),
+        "观察 [CapEx](term:) 吞噬率"
+    );
+
+    // Direct `setLink` command also accepts `drawer:` and `term:` via `extLinkProtocols`.
+    let mut cmd_doc = ProseEngine::from_markdown("底部正金字塔\n");
+    assert!(cmd_doc.set_text_selection(1, 7));
+    assert!(cmd_doc.run_command(
+        "setLink",
+        serde_json::json!({ "href": "drawer:val-bottom" })
+    ));
+    assert_eq!(
+        cmd_doc.to_markdown().trim(),
+        "[底部正金字塔](drawer:val-bottom)"
+    );
+
+    // 3. Pasting a registered custom URI scheme over a selection links it; empty caret pastes literal text.
+    let mut paste_doc = ProseEngine::from_markdown("季节性交易\n");
+    paste_doc.set_paste_link_schemes(&["drawer"]);
+    assert!(paste_doc.set_text_selection(1, 6));
+    assert!(paste_doc.paste_text("drawer:camp-seasonal"));
+    assert_eq!(
+        paste_doc.to_markdown().trim(),
+        "[季节性交易](drawer:camp-seasonal)"
+    );
+
+    // 4. Inline replacing a selected link (whole link or tail, via direct typing or Chinese IME)
+    //    preserves `drawer:<id>`, while collapsed typing after the link still exits cleanly.
+    let mut inline_doc = ProseEngine::from_markdown("详见[旧抽屉标题](drawer:camp-seasonal)\n");
+    assert!(inline_doc.set_text_selection(3, 8)); // selects entire `旧抽屉标题`
+    inline_doc.set_preedit("jijiexing");
+    assert!(inline_doc.commit_preedit("季节性规律"));
+    assert_eq!(
+        inline_doc.to_markdown().trim(),
+        "详见[季节性规律](drawer:camp-seasonal)"
+    );
+    // Collapsed typing immediately after the link stays plain text (exits link).
+    assert!(inline_doc.insert_text("，后面正文"));
+    assert_eq!(
+        inline_doc.to_markdown().trim(),
+        "详见[季节性规律](drawer:camp-seasonal)，后面正文"
+    );
+
+    // Selecting only the trailing substring of a drawer link also keeps the drawer link intact.
+    let mut tail_doc = ProseEngine::from_markdown("[季节性规律：中美差异](drawer:camp-seasonal)\n");
+    assert!(tail_doc.set_text_selection(6, 11)); // selects `：中美差异`
+    assert!(tail_doc.insert_text("（A股）"));
+    assert_eq!(
+        tail_doc.to_markdown().trim(),
+        "[季节性规律（A股）](drawer:camp-seasonal)"
+    );
+}

@@ -58,6 +58,13 @@ impl ProseEngine {
                 return self.apply(tr);
             }
         }
+        if !sel_empty
+            && !self.in_code_block()
+            && !trimmed.contains(char::is_whitespace)
+            && self.matches_paste_link_scheme(trimmed)
+        {
+            return self.run_command("setLink", json!({ "href": trimmed }));
+        }
         if self.in_code_block() {
             let mut tr = self.state.tr();
             tr.set_origin(TransactionOrigin::Paste);

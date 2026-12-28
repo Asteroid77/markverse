@@ -146,7 +146,13 @@ impl Syntax {
         let mut linked: usize = 0;
         let mut literal: usize = 0;
         let mut table: Option<Table> = None;
-        for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
+        let cjk_prep = crate::rich_editor::formats::preprocess_cjk_emphasis(source);
+        let parse_src = cjk_prep.as_ref().map_or(source, |p| p.text.as_str());
+        for (event, raw_range) in Parser::new_ext(parse_src, options()).into_offset_iter() {
+            let range = match cjk_prep.as_ref() {
+                Some(p) => p.map_range(raw_range),
+                None => raw_range,
+            };
             match event {
                 Event::Start(tag) => {
                     match tag {

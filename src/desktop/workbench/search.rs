@@ -1,6 +1,7 @@
 //! In-document search/replace, link/code entry modal, and folder-wide search.
 
-use super::{Panel, Workbench};
+use super::{EntryTarget, Panel, Workbench};
+use crate::desktop::writer::Writer;
 use gpui_kit::*;
 use std::path::PathBuf;
 
@@ -235,8 +236,31 @@ impl Workbench {
         self.find_matches(c);
         self.reveal_match(w, c);
     }
+    fn resolve_entry_target(&self, target: &EntryTarget) -> Option<Entity<Writer>> {
+        match target {
+            EntryTarget::Tab(tab_id) => self
+                .active_tab()
+                .filter(|t| t.id == *tab_id)
+                .map(|t| t.writer.clone()),
+            EntryTarget::Overlay(id) => self.ext_overlay_writer_by_id(id),
+        }
+    }
     pub(in crate::desktop) fn open_link(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let Some(entity) = self.active_writer() else {
+        let Some(target) = self
+            .ext_focused_overlay_target(w, c)
+            .or_else(|| self.active_tab().map(|t| EntryTarget::Tab(t.id)))
+        else {
+            return;
+        };
+        self.open_link_for(target, w, c);
+    }
+    pub(in crate::desktop) fn open_link_for(
+        &mut self,
+        target: EntryTarget,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(entity) = self.resolve_entry_target(&target) else {
             return;
         };
         if entity.read(c).read_only {
@@ -245,6 +269,11 @@ impl Workbench {
         self.cancel_input(w, c);
         let writer = entity.read(c);
         let anchor = writer.active_link_anchor_point();
+        let revision = if writer.is_prose_mode() {
+            writer.prose.committed_revision()
+        } else {
+            writer.editor.document.revision()
+        };
         let (range, label, url, existing) = if writer.is_prose_mode() {
             if let Some((start, end, text, href)) = writer.prose.active_link_info() {
                 (start..end, text, href, true)
@@ -270,12 +299,9 @@ impl Workbench {
             }
             (range, label, url, existing)
         };
-        let Some(tab_id) = self.active_tab().map(|t| t.id) else {
-            return;
-        };
         let panel = Panel::Link {
-            tab: tab_id,
-            revision: writer.editor.document.revision(),
+            target,
+            revision,
             range,
             existing,
         };
@@ -298,13 +324,30 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        let Some(entity) = self.active_writer() else {
+        let Some(target) = self.active_tab().map(|t| EntryTarget::Tab(t.id)) else {
+            return;
+        };
+        self.open_code_for(index, target, w, c);
+    }
+    pub(in crate::desktop) fn open_code_for(
+        &mut self,
+        index: usize,
+        target: EntryTarget,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let Some(entity) = self.resolve_entry_target(&target) else {
             return;
         };
         let writer = entity.read(c);
         if writer.read_only {
             return;
         }
+        let revision = if writer.is_prose_mode() {
+            writer.prose.committed_revision()
+        } else {
+            writer.editor.document.revision()
+        };
         let value = if writer.is_prose_mode() {
             let Some(lang) = writer.prose.code_language_at(index) else {
                 return;
@@ -316,12 +359,9 @@ impl Workbench {
             };
             code.language.clone()
         };
-        let Some(tab_id) = self.active_tab().map(|t| t.id) else {
-            return;
-        };
         let panel = Panel::Code {
-            tab: tab_id,
-            revision: writer.editor.document.revision(),
+            target,
+            revision,
             index,
         };
         self.entry_value.update(c, |s, c| s.set_value(value, w, c));
@@ -342,19 +382,30 @@ impl Workbench {
         let value = self.entry_value.read(c).value().trim().to_string();
         self.entry_label_invalid = matches!(panel, Panel::Link { .. })
             && (label.trim().is_empty() || label.contains(['\n', '\r']) || label.len() > 4096);
-        let (tab, revision) = match &panel {
-            Panel::Link { tab, revision, .. } | Panel::Code { tab, revision, .. } => {
-                (*tab, *revision)
+        let (target, revision) = match &panel {
+            Panel::Link {
+                target, revision, ..
             }
+            | Panel::Code {
+                target, revision, ..
+            } => (target.clone(), *revision),
             _ => return,
         };
-        let Some(entity) = self.active_writer() else {
+        let t = crate::i18n::t(self.prefs.language);
+        let Some(entity) = self.resolve_entry_target(&target) else {
+            self.entry_error = Some(t.err_doc_changed_reopen.into());
+            c.notify();
             return;
         };
-        let t = crate::i18n::t(self.prefs.language);
-        if self.active_tab().is_none_or(|t| t.id != tab)
-            || entity.read(c).editor.document.revision() != revision
-        {
+        let cur_revision = {
+            let wr = entity.read(c);
+            if wr.is_prose_mode() {
+                wr.prose.committed_revision()
+            } else {
+                wr.editor.document.revision()
+            }
+        };
+        if cur_revision != revision {
             self.entry_error = Some(t.err_doc_changed_reopen.into());
             c.notify();
             return;
@@ -385,34 +436,17 @@ impl Workbench {
                     {
                         return Err(t.err_invalid_link_label.to_owned());
                     }
-                    let lower = value.to_ascii_lowercase();
-                    if !remove
-                        && (value.trim().is_empty()
-                            || value.contains(['\n', '\r', '\0', '<', '>'])
-                            || lower.starts_with("javascript:")
-                            || lower.starts_with("data:")
-                            || value.len() > 8192)
-                    {
+                    if !remove && !crate::prose_engine::is_allowed_link_href(&value) {
                         return Err(t.err_invalid_link_url.to_owned());
                     }
                     if is_prose {
-                        writer.prose.set_text_selection(range.start, range.end);
                         if remove {
+                            writer.prose.set_text_selection(range.start, range.end);
                             writer
                                 .prose
                                 .run_command("unsetLink", serde_json::Value::Null);
-                        } else {
-                            let current_sel = writer.prose.selected_text();
-                            if current_sel != label {
-                                let start = range.start;
-                                writer.prose.insert_text(&label);
-                                let end = start + label.encode_utf16().count();
-                                writer.prose.set_text_selection(start, end);
-                            }
-                            writer.prose.run_command(
-                                "setLink",
-                                serde_json::json!({ "href": value.trim() }),
-                            );
+                        } else if !writer.prose.apply_link(range, &label, value.trim()) {
+                            return Err(t.err_invalid_link_url.to_owned());
                         }
                         writer.after_prose_edit(w, c);
                         return Ok(());

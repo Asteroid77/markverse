@@ -286,7 +286,9 @@ pub fn to_html_with_options(
     let mut active_footnote: Option<(String, String)> = None;
 
     let parser_opts = markdown::options() | Options::ENABLE_FOOTNOTES;
-    for event in Parser::new_ext(source, parser_opts) {
+    let cjk_prep = crate::rich_editor::formats::preprocess_cjk_emphasis(source);
+    let parse_src = cjk_prep.as_ref().map_or(source, |p| p.text.as_str());
+    for event in Parser::new_ext(parse_src, parser_opts) {
         if in_metadata_block {
             if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
                 in_metadata_block = false;
@@ -295,7 +297,14 @@ pub fn to_html_with_options(
         }
         if let Some(lang) = &in_code_block {
             match event {
-                Event::Text(text) => code_buf.push_str(&text),
+                Event::Text(text) => {
+                    let clean = cjk_prep
+                        .as_ref()
+                        .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
+                            p.strip(&text)
+                        });
+                    code_buf.push_str(&clean);
+                }
                 Event::End(TagEnd::CodeBlock) => {
                     let lang_token = lang.split_whitespace().next().unwrap_or("");
                     if lang_token.eq_ignore_ascii_case("mermaid")
@@ -332,7 +341,14 @@ pub fn to_html_with_options(
         }
         if let Some((ref src, ref title_attr, ref mut alt_buf)) = in_image {
             match event {
-                Event::Text(text) | Event::Code(text) => alt_buf.push_str(&text),
+                Event::Text(text) | Event::Code(text) => {
+                    let clean = cjk_prep
+                        .as_ref()
+                        .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
+                            p.strip(&text)
+                        });
+                    alt_buf.push_str(&clean);
+                }
                 Event::End(TagEnd::Image) => {
                     let alt = if alt_buf.is_empty() {
                         title_attr.as_str()
@@ -521,12 +537,17 @@ pub fn to_html_with_options(
                 _ => {}
             },
             Event::Text(text) => {
+                let clean = cjk_prep
+                    .as_ref()
+                    .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
+                        p.strip(&text)
+                    });
                 let heading_acc = if heading_open.is_some() {
                     Some(&mut heading_text)
                 } else {
                     None
                 };
-                push_text_with_highlights(&mut body, heading_acc, &text);
+                push_text_with_highlights(&mut body, heading_acc, &clean);
             }
             Event::Code(code) => {
                 if heading_open.is_some() {

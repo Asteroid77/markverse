@@ -658,4 +658,110 @@ impl ProseEngine {
         }
         self.apply(tr)
     }
+
+    /// Atomically create or update a link covering `range` with visible text `label`
+    /// and target `href` in one undoable transaction (bypassing InputRules and
+    /// preserving compatible non-link marks such as bold/italic).
+    /// Returns `false` without mutating the document if `href` is rejected or `range`
+    /// is invalid.
+    pub fn apply_link(&mut self, range: std::ops::Range<usize>, label: &str, href: &str) -> bool {
+        let href = href.trim();
+        if label.is_empty() || !super::is_allowed_link_href(href) {
+            return false;
+        }
+        self.cancel_preedit();
+        let doc = self.state.doc();
+        let max = doc.content().size();
+        let from = range.start.min(max);
+        let to = range.end.min(max).max(from);
+        let Some(link_ty) = self.state.schema().mark_type("link") else {
+            return false;
+        };
+        let mut attrs = Attrs::new();
+        attrs.insert("href".into(), Value::String(href.to_owned()));
+        let Ok(link_mark) = link_ty.create(Some(attrs)) else {
+            return false;
+        };
+        let (Ok(r_from), Ok(r_to)) = (doc.resolve(from), doc.resolve(to)) else {
+            return false;
+        };
+        if !r_from.parent().inline_content()
+            || r_from.depth != r_to.depth
+            || r_from.start(r_from.depth) != r_to.start(r_to.depth)
+        {
+            return false;
+        }
+
+        let existing_text = if from < to {
+            doc.text_between(from, to, Some(""), None)
+        } else {
+            String::new()
+        };
+
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::User);
+        tr.set_meta(
+            crate::rich_editor::extensions::link::PREVENT_AUTOLINK,
+            Value::Bool(true),
+        );
+
+        let end_pos = if from < to && existing_text == label {
+            // Strip any `code` mark (`excludes: "_"`) across `from..to` so explicit
+            // linking never becomes a silent no-op.
+            if let Some(code_ty) = self.state.schema().mark_type("code") {
+                let mut has_code = false;
+                doc.nodes_between(from, to, &mut |node, _, _, _| {
+                    if node.is_text() && code_ty.is_in_set(node.marks()).is_some() {
+                        has_code = true;
+                        return false;
+                    }
+                    true
+                });
+                if has_code {
+                    let _ = tr.remove_mark(
+                        from,
+                        to,
+                        crate::rich_editor::transform::MarkMatch::Type(code_ty),
+                    );
+                }
+            }
+            if tr.add_mark(from, to, link_mark).is_err() {
+                return false;
+            }
+            to
+        } else {
+            let mut base_marks: Vec<crate::rich_editor::model::Mark> = if from < to {
+                let mut found = None;
+                doc.nodes_between(from, to, &mut |node, _, _, _| {
+                    if node.is_text() {
+                        found = Some(node.marks().to_vec());
+                        return false;
+                    }
+                    true
+                });
+                found.unwrap_or_else(|| r_from.marks())
+            } else {
+                r_from.marks()
+            };
+            base_marks.retain(|m| {
+                !matches!(m.ty().name(), "link" | "code" | "raw")
+                    && !m.ty().excludes(&link_ty)
+                    && !link_ty.excludes(m.ty())
+            });
+            let final_marks = link_mark.add_to_set(&base_marks);
+            let node = self.state.schema().text(label, final_marks);
+            if tr
+                .replace_with(from, to, Fragment::from(vec![node]))
+                .is_err()
+            {
+                return false;
+            }
+            from + crate::rich_editor::model::utf16_len(label)
+        };
+
+        let clamped_end = end_pos.min(tr.doc().content().size());
+        let next_sel = TextSelection::create(tr.doc(), clamped_end, Some(clamped_end));
+        tr.set_selection(next_sel);
+        self.apply(tr)
+    }
 }
