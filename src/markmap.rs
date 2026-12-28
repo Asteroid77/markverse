@@ -57,6 +57,7 @@ pub enum NodeSide {
 #[derive(Clone, Debug)]
 pub struct LayoutNode {
     pub id: u64,
+    pub parent_id: Option<u64>,
     pub label: String,
     pub lines: Vec<String>,
     pub depth: u8,
@@ -106,14 +107,49 @@ pub struct MarkmapLayout {
 
 impl MarkmapLayout {
     /// Return a copy of this layout with manual per-node `(dx, dy)` drag offsets applied
-    /// to nodes, fold dots, and connected cubic Bézier edges.
+    /// intelligently:
+    /// 1. **Subtree coupling**: dragging a branch moves its entire descendant subtree
+    ///    (including children that were collapsed during the drag and expanded later).
+    /// 2. **Sibling anti-overlap**: if manual dragging or expansion causes sibling
+    ///    subtrees to collide, lower overlapping subtrees are pushed down cleanly
+    ///    with `V_GAP` breathing room.
+    /// 3. **Side-aware Bézier routing**: edge endpoints dynamically attach to the
+    ///    nearest left/right face of parent and child so curves never cut through text.
     pub fn with_node_offsets(&self, offsets: &std::collections::HashMap<u64, (f32, f32)>) -> Self {
         if offsets.is_empty() {
             return self.clone();
         }
         let mut out = self.clone();
-        for n in &mut out.nodes {
-            if let Some(&(dx, dy)) = offsets.get(&n.id) {
+        let id_to_idx: std::collections::HashMap<u64, usize> = out
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+
+        // 1. Subtree offset inheritance: accumulate ancestor offsets down the tree.
+        let mut inherited: Vec<(f32, f32)> = Vec::with_capacity(out.nodes.len());
+        for n in &out.nodes {
+            let mut acc_dx = 0.0_f32;
+            let mut acc_dy = 0.0_f32;
+            let mut cur_id = Some(n.id);
+            let mut guard = 0usize;
+            while let Some(id) = cur_id {
+                if guard > 64 {
+                    break;
+                }
+                guard += 1;
+                if let Some(&(dx, dy)) = offsets.get(&id) {
+                    acc_dx += dx;
+                    acc_dy += dy;
+                }
+                cur_id = id_to_idx.get(&id).and_then(|&idx| out.nodes[idx].parent_id);
+            }
+            inherited.push((acc_dx, acc_dy));
+        }
+
+        for (n, &(dx, dy)) in out.nodes.iter_mut().zip(inherited.iter()) {
+            if dx != 0.0 || dy != 0.0 {
                 n.x += dx;
                 n.y += dy;
                 if let Some((ref mut fx, ref mut fy)) = n.fold_dot {
@@ -122,18 +158,105 @@ impl MarkmapLayout {
                 }
             }
         }
+
+        // 2. Smart sibling subtree anti-overlap pass (bottom-up by depth).
+        let mut children_of: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, n) in out.nodes.iter().enumerate() {
+            if let Some(pid) = n.parent_id
+                && let Some(&pidx) = id_to_idx.get(&pid)
+            {
+                children_of.entry(pidx).or_default().push(idx);
+            }
+        }
+
+        let mut parent_indices: Vec<usize> = children_of
+            .iter()
+            .filter_map(|(&pidx, kids)| (kids.len() >= 2).then_some(pidx))
+            .collect();
+        // Process deepest parents first so inner subtree bounds settle before outer siblings.
+        parent_indices.sort_by(|&a, &b| out.nodes[b].depth.cmp(&out.nodes[a].depth));
+
+        let collect_subtree = |root_idx: usize,
+                               children_map: &std::collections::HashMap<usize, Vec<usize>>|
+         -> Vec<usize> {
+            let mut result = Vec::new();
+            let mut stack = vec![root_idx];
+            while let Some(cur) = stack.pop() {
+                result.push(cur);
+                if let Some(kids) = children_map.get(&cur) {
+                    stack.extend(kids.iter().copied());
+                }
+            }
+            result
+        };
+
+        for pidx in parent_indices {
+            let mut kids = children_of[&pidx].clone();
+            kids.sort_by(|&a, &b| {
+                let ya = out.nodes[a].y + out.nodes[a].h * 0.5;
+                let yb = out.nodes[b].y + out.nodes[b].h * 0.5;
+                ya.total_cmp(&yb).then_with(|| a.cmp(&b))
+            });
+
+            let mut placed_bboxes: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(kids.len());
+            for &kid_idx in &kids {
+                let members = collect_subtree(kid_idx, &children_of);
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &m in &members {
+                    let n = &out.nodes[m];
+                    min_x = min_x.min(n.x);
+                    max_x = max_x.max(n.x + n.w);
+                    min_y = min_y.min(n.y);
+                    max_y = max_y.max(n.y + n.h);
+                }
+
+                let mut push_y = 0.0_f32;
+                for &(px0, px1, _py0, py1) in &placed_bboxes {
+                    let h_overlap = px1 + 12.0 > min_x && max_x + 12.0 > px0;
+                    if h_overlap && py1 + V_GAP > min_y + push_y {
+                        push_y = (py1 + V_GAP) - min_y;
+                    }
+                }
+
+                if push_y > 0.0 {
+                    for &m in &members {
+                        let n = &mut out.nodes[m];
+                        n.y += push_y;
+                        if let Some((_, ref mut fy)) = n.fold_dot {
+                            *fy += push_y;
+                        }
+                    }
+                    min_y += push_y;
+                    max_y += push_y;
+                }
+
+                placed_bboxes.push((min_x, max_x, min_y, max_y));
+            }
+        }
+
+        // 3. Recompute side-aware cubic Bézier edges from settled node boxes.
         for e in &mut out.edges {
-            let (pdx, pdy) = offsets.get(&e.parent_id).copied().unwrap_or((0.0, 0.0));
-            let (cdx, cdy) = offsets.get(&e.child_id).copied().unwrap_or((0.0, 0.0));
-            if pdx != 0.0 || pdy != 0.0 || cdx != 0.0 || cdy != 0.0 {
-                e.x0 += pdx;
-                e.y0 += pdy;
-                e.x1 += cdx;
-                e.y1 += cdy;
-                let dx = e.x1 - e.x0;
-                e.cx0 = e.x0 + dx * 0.48;
+            if let (Some(&pidx), Some(&cidx)) =
+                (id_to_idx.get(&e.parent_id), id_to_idx.get(&e.child_id))
+            {
+                let p = &out.nodes[pidx];
+                let c = &out.nodes[cidx];
+                let p_mid_x = p.x + p.w * 0.5;
+                let c_mid_x = c.x + c.w * 0.5;
+                let go_right = c_mid_x >= p_mid_x;
+                e.x0 = if go_right { p.x + p.w } else { p.x };
+                e.y0 = p.y + p.h * 0.5;
+                e.x1 = if go_right { c.x } else { c.x + c.w };
+                e.y1 = c.y + c.h * 0.5;
+                let dir = if go_right { 1.0 } else { -1.0 };
+                let bend = (e.x1 - e.x0).abs().max(40.0) * 0.48 * dir;
+                e.cx0 = e.x0 + bend;
                 e.cy0 = e.y0;
-                e.cx1 = e.x1 - dx * 0.48;
+                e.cx1 = e.x1 - bend;
                 e.cy1 = e.y1;
             }
         }
@@ -640,8 +763,10 @@ fn measure_tree<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_subtree(
     tree: &MeasuredTree<'_>,
+    parent_id: Option<u64>,
     x_edge: f32,
     y_center: f32,
     side: NodeSide,
@@ -662,6 +787,7 @@ fn place_subtree(
 
     nodes.push(LayoutNode {
         id: tree.node.id,
+        parent_id,
         label: tree.node.label.clone(),
         lines: tree.lines.clone(),
         depth: tree.node.depth,
@@ -720,6 +846,7 @@ fn place_subtree(
         });
         place_subtree(
             child,
+            Some(tree.node.id),
             child_x_edge,
             child_cy,
             side,
@@ -749,6 +876,7 @@ pub fn layout_markmap(
             let has_children = !measured.node.children.is_empty();
             nodes.push(LayoutNode {
                 id: measured.node.id,
+                parent_id: None,
                 label: measured.node.label.clone(),
                 lines: measured.lines.clone(),
                 depth: 0,
@@ -793,6 +921,7 @@ pub fn layout_markmap(
                     });
                     place_subtree(
                         child,
+                        Some(measured.node.id),
                         child_x,
                         child_cy,
                         NodeSide::Right,
@@ -825,6 +954,7 @@ pub fn layout_markmap(
             let has_children = !measured.node.children.is_empty();
             nodes.push(LayoutNode {
                 id: measured.node.id,
+                parent_id: None,
                 label: measured.node.label.clone(),
                 lines: measured.lines.clone(),
                 depth: 0,
@@ -870,6 +1000,7 @@ pub fn layout_markmap(
                     });
                     place_subtree(
                         child,
+                        Some(measured.node.id),
                         child_x,
                         child_cy,
                         NodeSide::Right,
@@ -907,6 +1038,7 @@ pub fn layout_markmap(
                     });
                     place_subtree(
                         child,
+                        Some(measured.node.id),
                         child_x,
                         child_cy,
                         NodeSide::Left,
@@ -1187,5 +1319,59 @@ mod tests {
         assert!(svg.contains("&amp;"));
         assert!(!svg.contains("<script>"));
         assert!(svg.contains("第一阶段"));
+    }
+
+    #[test]
+    fn smart_offsets_couple_subtrees_avoid_overlap_and_reroute_edges() {
+        let md = "# Root\n## BranchA\n- LeafA1\n- LeafA2\n## BranchB\n- LeafB1\n";
+        let root = parse_markmap_tree(md, "Root");
+        let base = layout_markmap(&root, &HashSet::new(), MarkmapLayoutMode::Right, None);
+
+        let a_id = root.children[0].id;
+        let a1_id = root.children[0].children[0].id;
+        let b_id = root.children[1].id;
+
+        let base_a = base.nodes.iter().find(|n| n.id == a_id).unwrap();
+        let base_a1 = base.nodes.iter().find(|n| n.id == a1_id).unwrap();
+        let base_b = base.nodes.iter().find(|n| n.id == b_id).unwrap();
+
+        // 1. Drag BranchA downward right onto BranchB's position.
+        let mut offsets = std::collections::HashMap::new();
+        let dy = base_b.y - base_a.y;
+        offsets.insert(a_id, (40.0, dy));
+        let adjusted = base.with_node_offsets(&offsets);
+
+        let adj_a = adjusted.nodes.iter().find(|n| n.id == a_id).unwrap();
+        let adj_a1 = adjusted.nodes.iter().find(|n| n.id == a1_id).unwrap();
+        let adj_b = adjusted.nodes.iter().find(|n| n.id == b_id).unwrap();
+
+        // Subtree coupling: LeafA1 moved horizontally with BranchA.
+        assert!((adj_a1.x - (base_a1.x + 40.0)).abs() < 0.01);
+        // Anti-overlap: BranchA subtree and BranchB subtree do not collide vertically.
+        let a_bottom = adj_a.y + adj_a.h;
+        let b_bottom = adj_b.y + adj_b.h;
+        assert!(
+            adj_b.y >= a_bottom + V_GAP - 0.5 || adj_a.y >= b_bottom + V_GAP - 0.5,
+            "BranchA ({}..{}) and BranchB ({}..{}) should not overlap",
+            adj_a.y,
+            a_bottom,
+            adj_b.y,
+            b_bottom
+        );
+
+        // 2. Drag BranchB far to the left of Root: edge should attach to Root's left face
+        //    and BranchB's right face.
+        let mut left_offsets = std::collections::HashMap::new();
+        left_offsets.insert(b_id, (-600.0, 0.0));
+        let left_layout = base.with_node_offsets(&left_offsets);
+        let root_node = left_layout.nodes.iter().find(|n| n.id == root.id).unwrap();
+        let left_b = left_layout.nodes.iter().find(|n| n.id == b_id).unwrap();
+        let edge_b = left_layout
+            .edges
+            .iter()
+            .find(|e| e.child_id == b_id)
+            .unwrap();
+        assert!((edge_b.x0 - root_node.x).abs() < 0.01);
+        assert!((edge_b.x1 - (left_b.x + left_b.w)).abs() < 0.01);
     }
 }

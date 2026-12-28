@@ -388,10 +388,10 @@ impl MarkmapView {
     }
 
     fn toggle_fold(&mut self, node_id: u64) {
-        // Anchor-pin the clicked node's current layout position so folding/unfolding
-        // never makes the node or its fold dot jump away from the user's cursor.
-        let old_pos = self
-            .layout
+        // Anchor-pin the clicked node's current effective position (including any manual
+        // subtree drag offset) so folding/unfolding never makes the node jump away.
+        let old_effective = self.layout.with_node_offsets(&self.node_offsets);
+        let old_pos = old_effective
             .nodes
             .iter()
             .find(|n| n.id == node_id)
@@ -414,8 +414,9 @@ impl MarkmapView {
         }
         self.rebuild_layout();
 
+        let new_effective = self.layout.with_node_offsets(&self.node_offsets);
         if let Some((old_x, old_y)) = old_pos
-            && let Some(new_node) = self.layout.nodes.iter().find(|n| n.id == node_id)
+            && let Some(new_node) = new_effective.nodes.iter().find(|n| n.id == node_id)
         {
             let new_x = new_node.x;
             let new_y = new_node.y + new_node.h * 0.5;
@@ -956,6 +957,7 @@ fn render_node_element(
 ) -> AnyElement {
     let branch_col = mp.branch_color(n.branch_idx);
     let node_id = n.id;
+    let node_depth = n.depth;
     let source_line = n.source_line;
     let left = pan.x + px(n.x * zoom);
     let top = pan.y + px(n.y * zoom);
@@ -1032,14 +1034,21 @@ fn render_node_element(
                 c.stop_propagation();
                 this.selected_node = Some(node_id);
                 if ev.click_count >= 2 {
+                    this.dragging = None;
                     this.dragging_node = None;
                     c.emit(MarkmapEvent::JumpToLine(source_line));
+                } else if node_depth == 0 {
+                    // Dragging the root node smoothly pans the entire mindmap as one unit.
+                    this.dragging = Some((ev.position, this.pan));
+                    this.dragging_node = None;
+                    c.notify();
                 } else {
                     let cur = this
                         .node_offsets
                         .get(&node_id)
                         .copied()
                         .unwrap_or((0.0, 0.0));
+                    this.dragging = None;
                     this.dragging_node = Some((node_id, ev.position, cur));
                     c.notify();
                 }
