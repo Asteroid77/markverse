@@ -80,6 +80,8 @@ pub struct LayoutNode {
 /// A smooth cubic Bézier connector between a parent and child node.
 #[derive(Clone, Copy, Debug)]
 pub struct LayoutEdge {
+    pub parent_id: u64,
+    pub child_id: u64,
     pub x0: f32,
     pub y0: f32,
     pub cx0: f32,
@@ -100,6 +102,43 @@ pub struct MarkmapLayout {
     pub nodes: Vec<LayoutNode>,
     pub edges: Vec<LayoutEdge>,
     pub total_nodes: usize,
+}
+
+impl MarkmapLayout {
+    /// Return a copy of this layout with manual per-node `(dx, dy)` drag offsets applied
+    /// to nodes, fold dots, and connected cubic Bézier edges.
+    pub fn with_node_offsets(&self, offsets: &std::collections::HashMap<u64, (f32, f32)>) -> Self {
+        if offsets.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        for n in &mut out.nodes {
+            if let Some(&(dx, dy)) = offsets.get(&n.id) {
+                n.x += dx;
+                n.y += dy;
+                if let Some((ref mut fx, ref mut fy)) = n.fold_dot {
+                    *fx += dx;
+                    *fy += dy;
+                }
+            }
+        }
+        for e in &mut out.edges {
+            let (pdx, pdy) = offsets.get(&e.parent_id).copied().unwrap_or((0.0, 0.0));
+            let (cdx, cdy) = offsets.get(&e.child_id).copied().unwrap_or((0.0, 0.0));
+            if pdx != 0.0 || pdy != 0.0 || cdx != 0.0 || cdy != 0.0 {
+                e.x0 += pdx;
+                e.y0 += pdy;
+                e.x1 += cdx;
+                e.y1 += cdy;
+                let dx = e.x1 - e.x0;
+                e.cx0 = e.x0 + dx * 0.48;
+                e.cy0 = e.y0;
+                e.cx1 = e.x1 - dx * 0.48;
+                e.cy1 = e.y1;
+            }
+        }
+        out
+    }
 }
 
 /// Theme-aware color palette for rendering Markmap in SVG or GPUI.
@@ -666,6 +705,8 @@ fn place_subtree(
         let child_cy = cursor_y + child.subtree_h * 0.5;
         let dx = child_x_edge - parent_x;
         edges.push(LayoutEdge {
+            parent_id: tree.node.id,
+            child_id: child.node.id,
             x0: parent_x,
             y0: y_center,
             cx0: parent_x + dx * 0.48,
@@ -737,6 +778,8 @@ pub fn layout_markmap(
                     let child_cy = cursor_y + child.subtree_h * 0.5;
                     let dx = child_x - parent_x;
                     edges.push(LayoutEdge {
+                        parent_id: measured.node.id,
+                        child_id: child.node.id,
                         x0: parent_x,
                         y0: root_cy,
                         cx0: parent_x + dx * 0.48,
@@ -812,6 +855,8 @@ pub fn layout_markmap(
                     let child_cy = cursor_y + child.subtree_h * 0.5;
                     let dx = child_x - parent_x;
                     edges.push(LayoutEdge {
+                        parent_id: measured.node.id,
+                        child_id: child.node.id,
                         x0: parent_x,
                         y0: root_cy,
                         cx0: parent_x + dx * 0.48,
@@ -847,6 +892,8 @@ pub fn layout_markmap(
                     let child_cy = cursor_y + child.subtree_h * 0.5;
                     let dx = child_x - parent_x;
                     edges.push(LayoutEdge {
+                        parent_id: measured.node.id,
+                        child_id: child.node.id,
                         x0: parent_x,
                         y0: root_cy,
                         cx0: parent_x + dx * 0.48,

@@ -289,6 +289,10 @@ pub(super) struct MarkmapView {
     zoom: f32,
     pan: Point<Pixels>,
     dragging: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Per-node manual `(dx, dy)` drag offsets in layout coordinates.
+    node_offsets: HashMap<u64, (f32, f32)>,
+    /// Active node drag: `(node_id, mouse_start, initial_offset)`.
+    dragging_node: Option<(u64, Point<Pixels>, (f32, f32))>,
     needs_fit: bool,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     selected_node: Option<u64>,
@@ -313,6 +317,8 @@ impl MarkmapView {
             zoom: 1.0,
             pan: point(px(0.), px(0.)),
             dragging: None,
+            node_offsets: HashMap::new(),
+            dragging_node: None,
             needs_fit: true,
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             selected_node: None,
@@ -350,6 +356,7 @@ impl MarkmapView {
     }
 
     fn fit_to_viewport(&mut self) {
+        self.node_offsets.clear();
         let vp = self.viewport_bounds.get();
         let vw = f32::from(vp.size.width);
         let vh = f32::from(vp.size.height);
@@ -416,7 +423,8 @@ impl MarkmapView {
     }
 
     fn current_svg(&self) -> String {
-        render_markmap_svg(&self.layout, markmap_palette_from(self.palette))
+        let effective = self.layout.with_node_offsets(&self.node_offsets);
+        render_markmap_svg(&effective, markmap_palette_from(self.palette))
     }
 }
 
@@ -504,7 +512,8 @@ impl Render for MarkmapView {
         let is_empty = self.layout.nodes.len() <= 1;
 
         let bounds_probe_cell = self.viewport_bounds.clone();
-        let edges = self.layout.edges.clone();
+        let effective_layout = self.layout.with_node_offsets(&self.node_offsets);
+        let edges = effective_layout.edges.clone();
         let zoom = self.zoom;
         let pan = self.pan;
 
@@ -540,7 +549,7 @@ impl Render for MarkmapView {
 
         // Layer 2: Crisp GPUI node cards + interactive fold dots.
         let mut nodes_layer = div().absolute().inset_0();
-        for (idx, n) in self.layout.nodes.iter().enumerate() {
+        for (idx, n) in effective_layout.nodes.iter().enumerate() {
             nodes_layer = nodes_layer.child(render_node_element(
                 idx,
                 n,
@@ -606,7 +615,12 @@ impl Render for MarkmapView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, c| {
-                if let Some((start_pos, start_pan)) = this.dragging {
+                if let Some((node_id, start_pos, (base_dx, base_dy))) = this.dragging_node {
+                    let dx = base_dx + f32::from(ev.position.x - start_pos.x) / this.zoom;
+                    let dy = base_dy + f32::from(ev.position.y - start_pos.y) / this.zoom;
+                    this.node_offsets.insert(node_id, (dx, dy));
+                    c.notify();
+                } else if let Some((start_pos, start_pan)) = this.dragging {
                     this.pan = point(
                         start_pan.x + (ev.position.x - start_pos.x),
                         start_pan.y + (ev.position.y - start_pos.y),
@@ -618,6 +632,7 @@ impl Render for MarkmapView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.dragging = None;
+                    this.dragging_node = None;
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, c| {
@@ -997,8 +1012,15 @@ fn render_node_element(
                 c.stop_propagation();
                 this.selected_node = Some(node_id);
                 if ev.click_count >= 2 {
+                    this.dragging_node = None;
                     c.emit(MarkmapEvent::JumpToLine(source_line));
                 } else {
+                    let cur = this
+                        .node_offsets
+                        .get(&node_id)
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    this.dragging_node = Some((node_id, ev.position, cur));
                     c.notify();
                 }
             }),

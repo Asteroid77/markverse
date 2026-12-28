@@ -4347,6 +4347,10 @@ impl Render for Workbench {
                                 if phase != DispatchPhase::Capture || !ev.modifiers.secondary(cx) {
                                     return;
                                 }
+                                // Let the interactive Markmap canvas handle Ctrl/Cmd+Scroll zoom directly.
+                                if weak.read_with(cx, |s, _| s.mindmap_open).unwrap_or(false) {
+                                    return;
+                                }
                                 let is_ui_scale = ev.modifiers.alt;
                                 let step: Option<f32> = match ev.delta {
                                     ScrollDelta::Lines(lines) => {
