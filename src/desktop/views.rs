@@ -688,26 +688,6 @@ impl Workbench {
                                 },
                             )
                             .when(has_tab, |d| d.child(mode_button))
-                            .when(has_tab, |d| {
-                                let mm_tip = match self.prefs.language {
-                                    crate::preferences::UiLanguage::ZhCn => "思维导图 (Markmap)",
-                                    crate::preferences::UiLanguage::ZhTw => "心智圖 (Markmap)",
-                                    crate::preferences::UiLanguage::Ja => {
-                                        "マインドマップ (Markmap)"
-                                    }
-                                    crate::preferences::UiLanguage::Ko => "마인드맵 (Markmap)",
-                                    crate::preferences::UiLanguage::En => "Mindmap View (Markmap)",
-                                };
-                                d.child(
-                                    button("titlebar-mindmap-toggle", "diagram", mm_tip, p, cx)
-                                        .compact()
-                                        .quiet()
-                                        .active(self.mindmap_open)
-                                        .on_click(
-                                            cx.listener(|s, _, w, c| s.toggle_mindmap_view(w, c)),
-                                        ),
-                                )
-                            })
                             .when(self.prefs.experimental_graph_view, |d| {
                                 d.child(
                                     button(

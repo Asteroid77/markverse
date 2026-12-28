@@ -22,7 +22,7 @@ impl Workbench {
             return Vec::new();
         };
         match panel {
-            Panel::View => (0..17).collect(),
+            Panel::View => (0..18).collect(),
             Panel::Format => {
                 let extra = if self
                     .active_writer()
@@ -185,23 +185,38 @@ impl Workbench {
                         self.view_recent_submenu = false;
                         c.notify();
                     }
-                    9 => self.set_mode(false, false, w, c),
-                    10 => self.set_mode(true, false, w, c),
-                    11 => self.set_mode(false, true, w, c),
+                    9 => {
+                        self.mindmap_open = false;
+                        self.set_mode(false, false, w, c);
+                    }
+                    10 => {
+                        self.mindmap_open = false;
+                        self.set_mode(true, false, w, c);
+                    }
+                    11 => {
+                        self.panel = None;
+                        if !self.mindmap_open {
+                            self.toggle_mindmap_view(w, c);
+                        }
+                    }
                     12 => {
+                        self.mindmap_open = false;
+                        self.set_mode(false, true, w, c);
+                    }
+                    13 => {
                         self.toggle_focus_mode(w, c);
                         self.dismiss(w, c);
                     }
-                    13 => {
+                    14 => {
                         self.toggle_paragraph_focus(c);
                         self.dismiss(w, c);
                     }
-                    14 => {
+                    15 => {
                         self.toggle_typewriter(w, c);
                         self.dismiss(w, c);
                     }
-                    15 => self.show_panel(Panel::Format, w, c),
-                    16 => self.open_command_palette(w, c),
+                    16 => self.show_panel(Panel::Format, w, c),
+                    17 => self.open_command_palette(w, c),
                     _ => {}
                 }
             }
@@ -838,10 +853,28 @@ impl Workbench {
                     // Group 3: 视图与模式
                     .separator(p);
 
+                let mindmap_label = match self.prefs.language {
+                    crate::preferences::UiLanguage::ZhCn => "思维导图",
+                    crate::preferences::UiLanguage::ZhTw => "心智圖",
+                    crate::preferences::UiLanguage::Ja => "マインドマップ",
+                    crate::preferences::UiLanguage::Ko => "마인드맵",
+                    crate::preferences::UiLanguage::En => "Mindmap",
+                };
                 for (offset, label, ic, checked) in [
-                    (0usize, t.mode_writing, "edit", !source && !reading),
-                    (1, t.mode_markdown_source, "code", source),
-                    (2, t.mode_preview, "read", reading),
+                    (
+                        0usize,
+                        t.mode_writing,
+                        "edit",
+                        !self.mindmap_open && !source && !reading,
+                    ),
+                    (
+                        1,
+                        t.mode_markdown_source,
+                        "code",
+                        !self.mindmap_open && source,
+                    ),
+                    (2, mindmap_label, "diagram", self.mindmap_open),
+                    (3, t.mode_preview, "read", !self.mindmap_open && reading),
                 ] {
                     let row_idx = 9 + offset;
                     menu = menu.child(
@@ -857,7 +890,15 @@ impl Workbench {
                             .highlighted(highlighted == Some(row_idx))
                             .on_hover(hover_sync(row_idx))
                             .on_click(cx.listener(move |s, _, w, c| {
-                                s.set_mode(offset == 1, offset == 2, w, c)
+                                if offset == 2 {
+                                    s.panel = None;
+                                    if !s.mindmap_open {
+                                        s.toggle_mindmap_view(w, c);
+                                    }
+                                } else {
+                                    s.mindmap_open = false;
+                                    s.set_mode(offset == 1, offset == 3, w, c);
+                                }
                             })),
                     );
                 }
@@ -871,8 +912,8 @@ impl Workbench {
                             .icon("focus")
                             .shortcut("F11")
                             .checked(self.focus_mode)
-                            .highlighted(highlighted == Some(12))
-                            .on_hover(hover_sync(12))
+                            .highlighted(highlighted == Some(13))
+                            .on_hover(hover_sync(13))
                             .on_click(cx.listener(|s, _, w, c| {
                                 s.toggle_focus_mode(w, c);
                                 s.dismiss(w, c);
@@ -884,8 +925,8 @@ impl Workbench {
                             .icon("eye")
                             .shortcut("F8")
                             .checked(self.paragraph_focus)
-                            .highlighted(highlighted == Some(13))
-                            .on_hover(hover_sync(13))
+                            .highlighted(highlighted == Some(14))
+                            .on_hover(hover_sync(14))
                             .on_click(cx.listener(|s, _, w, c| {
                                 s.toggle_paragraph_focus(c);
                                 s.dismiss(w, c);
@@ -897,8 +938,8 @@ impl Workbench {
                             .icon("edit")
                             .shortcut("F9")
                             .checked(self.typewriter)
-                            .highlighted(highlighted == Some(14))
-                            .on_hover(hover_sync(14))
+                            .highlighted(highlighted == Some(15))
+                            .on_hover(hover_sync(15))
                             .on_click(cx.listener(|s, _, w, c| {
                                 s.toggle_typewriter(w, c);
                                 s.dismiss(w, c);
@@ -909,8 +950,8 @@ impl Workbench {
                             .compact()
                             .icon("plus")
                             .shortcut("/")
-                            .highlighted(highlighted == Some(15))
-                            .on_hover(hover_sync(15))
+                            .highlighted(highlighted == Some(16))
+                            .on_hover(hover_sync(16))
                             .on_click(cx.listener(|s, _, w, c| s.show_panel(Panel::Format, w, c))),
                     )
                     .child(
@@ -918,8 +959,8 @@ impl Workbench {
                             .compact()
                             .icon("search")
                             .shortcut(platform::shortcut("P"))
-                            .highlighted(highlighted == Some(16))
-                            .on_hover(hover_sync(16))
+                            .highlighted(highlighted == Some(17))
+                            .on_hover(hover_sync(17))
                             .on_click(cx.listener(|s, _, w, c| s.open_command_palette(w, c))),
                     );
 
