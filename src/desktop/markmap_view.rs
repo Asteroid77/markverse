@@ -569,12 +569,15 @@ impl MarkmapView {
             self.collapsed = currently_collapsed.into_iter().collect();
             self.max_depth = None;
         }
-        if !self.collapsed.remove(&node_id) {
+        let expanding = self.collapsed.remove(&node_id);
+        if !expanding {
             self.collapsed.insert(node_id);
         }
         self.rebuild_layout();
 
         let new_effective = self.layout.with_node_offsets(&self.node_offsets);
+        let old_pan = self.pan;
+        let mut pinned_pan = old_pan;
         let mut pan_shift_layout = (0.0_f32, 0.0_f32);
         if let Some((old_x, old_y)) = old_pos
             && let Some(new_node) = new_effective.nodes.iter().find(|n| n.id == node_id)
@@ -583,13 +586,68 @@ impl MarkmapView {
             let new_y = new_node.y + new_node.h * 0.5;
             let dx_layout = old_x - new_x;
             let dy_layout = old_y - new_y;
-            self.pan = point(
-                self.pan.x + px(dx_layout * self.zoom),
-                self.pan.y + px(dy_layout * self.zoom),
+            pinned_pan = point(
+                old_pan.x + px(dx_layout * self.zoom),
+                old_pan.y + px(dy_layout * self.zoom),
             );
             // Express previous node positions in the new pan's coordinate space so frame 0
             // matches the exact previous screen pixels.
             pan_shift_layout = (-dx_layout, -dy_layout);
+        }
+
+        // If expanding causes the mindmap to spill outside the viewport safe area,
+        // smoothly pan (and gently zoom out if needed) back to center instead of clipping.
+        let mut auto_recentered = false;
+        if expanding && !new_effective.nodes.is_empty() {
+            let vp = self.viewport_bounds.get();
+            let vw = f32::from(vp.size.width);
+            let vh = f32::from(vp.size.height);
+            if vw > 120.0 && vh > 120.0 {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for n in &new_effective.nodes {
+                    min_x = min_x.min(n.x);
+                    max_x = max_x.max(n.x + n.w);
+                    min_y = min_y.min(n.y);
+                    max_y = max_y.max(n.y + n.h);
+                }
+                let ppx = f32::from(pinned_pan.x);
+                let ppy = f32::from(pinned_pan.y);
+                let sx0 = ppx + min_x * self.zoom;
+                let sx1 = ppx + max_x * self.zoom;
+                let sy0 = ppy + min_y * self.zoom;
+                let sy1 = ppy + max_y * self.zoom;
+                let pad_x = 40.0;
+                let pad_top = 56.0;
+                let pad_bottom = 68.0;
+                if sx0 < pad_x || sx1 > vw - pad_x || sy0 < pad_top || sy1 > vh - pad_bottom {
+                    let tree_w = (max_x - min_x).max(1.0);
+                    let tree_h = (max_y - min_y).max(1.0);
+                    let fit_z = ((vw - 72.0) / tree_w)
+                        .min((vh - 110.0) / tree_h)
+                        .clamp(0.30, self.zoom);
+                    let target_pan = (
+                        (vw - tree_w * fit_z) * 0.5 - min_x * fit_z,
+                        (vh - tree_h * fit_z) * 0.5 - min_y * fit_z,
+                    );
+                    self.camera_anim = Some(CameraAnim {
+                        started_at: Instant::now(),
+                        duration: Duration::from_millis(260),
+                        from_zoom: self.zoom,
+                        to_zoom: fit_z,
+                        from_pan: (f32::from(old_pan.x), f32::from(old_pan.y)),
+                        to_pan: target_pan,
+                    });
+                    // Keep self.pan at old_pan as CameraAnim's start frame so frame 0 has zero jump.
+                    pan_shift_layout = (0.0, 0.0);
+                    auto_recentered = true;
+                }
+            }
+        }
+        if !auto_recentered {
+            self.pan = pinned_pan;
         }
 
         let (sx, sy) = pan_shift_layout;
@@ -652,7 +710,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
     match lang {
         UiLanguage::ZhCn => MarkmapStrings {
             back_to_edit: "返回编辑",
-            fit: "适应",
+            fit: "适应画布",
             all: "全部",
             layout_right: "向右",
             layout_balanced: "均衡",
@@ -663,7 +721,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
         },
         UiLanguage::ZhTw => MarkmapStrings {
             back_to_edit: "返回編輯",
-            fit: "適應",
+            fit: "適應畫布",
             all: "全部",
             layout_right: "向右",
             layout_balanced: "均衡",
@@ -696,7 +754,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
         },
         UiLanguage::En => MarkmapStrings {
             back_to_edit: "Back to Editor",
-            fit: "Fit",
+            fit: "Fit to Canvas",
             all: "All",
             layout_right: "Right",
             layout_balanced: "Balanced",
@@ -1075,6 +1133,20 @@ impl Render for MarkmapView {
                                         .map(|a| a.to_zoom)
                                         .unwrap_or(this.zoom);
                                     this.set_zoom_centered(base + 0.15);
+                                    c.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("mm-fit-canvas")
+                                .cursor_pointer()
+                                .ghost()
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .text_color(rgb(fp.muted))
+                                .tooltip(s.fit)
+                                .child(icon("focus").with_size(px(13.)))
+                                .on_click(cx.listener(|this, _, _, c| {
+                                    this.fit_to_viewport(true);
                                     c.notify();
                                 })),
                         )
