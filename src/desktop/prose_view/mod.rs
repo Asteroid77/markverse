@@ -32,7 +32,9 @@ pub(super) use bubble_menu::{
 pub(super) use canvas::render_prose_canvas;
 pub(super) use folding::HeadingFolds;
 pub(in crate::desktop) use hooks::{TableBoundsHook, TableRowBoundsProbe};
-pub(super) use images::{render_image_card, render_inline_badge_image};
+pub(super) use images::{
+    AnimatedGifElement, load_animated_gif, render_image_card, render_inline_badge_image,
+};
 pub(super) use layout::{
     BlockDrag, ProseLayout, TableDrag, TableDragAxis, TableMultiSelect, TableResize,
     TableResizeAxis,

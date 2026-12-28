@@ -122,7 +122,17 @@
 | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (`arm64`) / Intel (`x64`) | `.dmg` 安装映像（推荐，打开后将 `MarkVerse.app` 拖入「应用程序」）· `.zip` 便携版 / 应用内更新包 |
 | **Windows** | `x64` | `.exe` 安装程序 · `.zip` 便携版 Zip |
-| **Linux** | `x64` (Wayland / X11) | `.tar.gz` 压缩包 |
+| **Linux** | `x64` (Wayland / X11) | `.tar.gz` 压缩包 · [FlatPark (Flatpak)](https://flatpark.org/apps/dev.markverse.app/) |
+
+### Linux (通过 FlatPark 安装 Flatpak)
+
+```bash
+flatpak remote-add --if-not-exists --user flatpark https://dl.flatpark.org/flatpark.flatpakrepo
+flatpak install --user flatpark dev.markverse.app
+```
+
+> [!NOTE]
+> [FlatPark](https://flatpark.org/apps/dev.markverse.app/) 直接从官方 GitHub Releases 下载发布包，后续可通过 `flatpak update` 更新。通过 FlatPark 安装的用户如遇问题，请优先反馈给 FlatPark 排查跟进。
 
 ## 常用快捷键
 

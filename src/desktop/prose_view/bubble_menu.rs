@@ -50,11 +50,50 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
     if !presence.should_render() {
         return None;
     }
-    let rects = writer
-        .prose_layout
-        .borrow()
-        .selection_rects(sel.from(), sel.to());
-    let first = rects.first()?;
+    let layout = writer.prose_layout.borrow();
+    let anchor_rect = if sel
+        .as_custom::<crate::rich_editor::tables::CellSelection>()
+        .is_some()
+    {
+        // For multi-cell / column / row table selections (`CellSelection`), `sel.from()..sel.to()`
+        // only covers the primary (`head`) cell — which for column selections is the *bottom* row!
+        // Anchor the bubble menu to the top-most selected cell(s) instead so it appears right
+        // above the selected column/row near the grip handle the user clicked.
+        let mut cell_rects = Vec::new();
+        for range in sel.ranges() {
+            cell_rects.extend(layout.selection_rects(range.from.pos, range.to.pos));
+        }
+        let min_top = cell_rects.iter().map(|r| r.top()).reduce(Pixels::min)?;
+        let top_row_tol = px(6.);
+        let mut left_x = Pixels::MAX;
+        let mut right_x = Pixels::MIN;
+        let mut bottom_y = min_top;
+        for r in &cell_rects {
+            if r.top() <= min_top + top_row_tol {
+                left_x = left_x.min(r.left());
+                right_x = right_x.max(r.right());
+                bottom_y = bottom_y.max(r.bottom());
+            }
+        }
+        Bounds::new(
+            point(left_x, min_top),
+            size(
+                (right_x - left_x).max(px(16.)),
+                (bottom_y - min_top).max(px(16.)),
+            ),
+        )
+    } else {
+        let rects = layout.selection_rects(sel.from(), sel.to());
+        // Prefer the top-most visible selection rect inside the viewport when selecting across
+        // scrolled paragraphs so the bubble menu stays near visible selected text.
+        rects
+            .iter()
+            .copied()
+            .find(|r| r.bottom() >= viewport.top() && r.top() <= viewport.bottom())
+            .or_else(|| rects.first().copied())?
+    };
+    drop(layout);
+    let first = &anchor_rect;
     let p = writer.palette;
     let bp = floating_palette(p);
     let bubble_w = if writer.read_only {

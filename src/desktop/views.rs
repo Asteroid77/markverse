@@ -1486,7 +1486,7 @@ impl Workbench {
         let indent = depth as f32 * depth_step;
         let row_bg: Hsla = if is_active_file {
             rgb(p.nav_selected_bg(true)).into()
-        } else if is_context_target {
+        } else if is_context_target || is_kbd_selected {
             rgb(p.hover).into()
         } else {
             transparent_black()
@@ -1506,14 +1506,10 @@ impl Workbench {
             .role(Role::TreeItem)
             .relative()
             .w_full()
-            .when(is_context_target || is_kbd_selected, |d| {
+            .when(is_context_target, |d| {
                 d.rounded(px(6.5))
                     .border_1()
-                    .border_color(if is_context_target {
-                        p.accent_soft(if p.dark { 0.80 } else { 0.70 })
-                    } else {
-                        p.accent_soft(if p.dark { 0.65 } else { 0.50 })
-                    })
+                    .border_color(p.accent_soft(if p.dark { 0.80 } else { 0.70 }))
             })
             .child(
                 Button::new(("folder-file", index))
@@ -1543,21 +1539,27 @@ impl Workbench {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(fg_hex))
-                            .when(has_subfolders && directory, |d| {
-                                d.child(
-                                    div()
-                                        .size(px(14.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(rgb(p.muted))
-                                        .child(SpringChevron::new(
-                                            ("folder-chev", index),
-                                            is_open,
-                                            px(12.),
-                                        )),
-                                )
+                            .when(has_subfolders, |d| {
+                                if directory {
+                                    d.child(
+                                        div()
+                                            .size(px(14.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(p.muted))
+                                            .child(SpringChevron::new(
+                                                ("folder-chev", index),
+                                                is_open,
+                                                px(12.),
+                                            )),
+                                    )
+                                } else {
+                                    // Align child file icons directly with their parent folder's
+                                    // label start (`chevron 14 + gap 5 + folder 13.5 + gap 5 - step 16 - gap 5 = 16.5`).
+                                    d.child(div().w(px(16.5)).flex_shrink_0())
+                                }
                             })
                             .child(
                                 div()
@@ -2928,8 +2930,8 @@ impl Workbench {
     fn footer(
         &self,
         chrome_opacity: f32,
-        wide_canvas: bool,
-        has_headings: bool,
+        _wide_canvas: bool,
+        _has_headings: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p();
@@ -3066,12 +3068,60 @@ impl Workbench {
         }
         let line = source[..safe_head].bytes().filter(|&b| b == b'\n').count() + 1;
 
-        let toc_active = if self.prefs.toc_in_sidebar {
-            self.sidebar && self.outline && !self.focus_mode
-        } else {
-            has_headings
-                && !self.focus_mode
-                && ((wide_canvas && self.toc_pinned) || (!wide_canvas && self.toc_narrow_open))
+        let mindmap_active = self.mindmap_open;
+        let visual_active = !mindmap_active && !source_mode;
+        let source_active = !mindmap_active && source_mode;
+        let (visual_label, visual_tip, mm_label, mm_tip) = match self.prefs.language {
+            crate::preferences::UiLanguage::ZhCn => (
+                if read_only { "阅读" } else { "编辑" },
+                if read_only {
+                    "阅读视图"
+                } else {
+                    "可视化编辑视图"
+                },
+                "导图",
+                "思维导图视图 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::ZhTw => (
+                if read_only { "閱讀" } else { "編輯" },
+                if read_only {
+                    "閱讀檢視"
+                } else {
+                    "視覺化編輯檢視"
+                },
+                "心智圖",
+                "心智圖檢視 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::Ja => (
+                if read_only { "閲覧" } else { "編集" },
+                if read_only {
+                    "閲覧モード"
+                } else {
+                    "ビジュアル編集"
+                },
+                "マップ",
+                "マインドマップ表示 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::Ko => (
+                if read_only { "읽기" } else { "편집" },
+                if read_only {
+                    "읽기 보기"
+                } else {
+                    "시각적 편집 보기"
+                },
+                "맵",
+                "마인드맵 보기 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::En => (
+                if read_only { "Read" } else { "Editor" },
+                if read_only {
+                    "Reading View"
+                } else {
+                    "Visual Editor"
+                },
+                "Mindmap",
+                "Mindmap View (Markmap)",
+            ),
         };
         let sep = || {
             div()
@@ -3107,84 +3157,108 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .opacity(chrome_opacity)
-                    // ── Left: lightweight view toggles (Outline + Source) ──
+                    // ── Left: closed-loop 3-state view switcher (Editor / Mindmap / Source) ──
                     .child(
-                        Button::new("footer-outline")
-                            .ghost()
-                            .cursor_pointer()
-                            .h(px(24.))
-                            .px(px(7.))
-                            .rounded(px(5.))
-                            .text_size(px(ui - 1.5))
-                            .text_color(rgb(if toc_active { p.accent } else { p.muted }))
-                            .when(toc_active, |b| {
-                                b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
-                            })
-                            .tooltip(if has_headings {
-                                t.status_toggle_toc
-                            } else {
-                                t.status_toc_needs_heading
-                            })
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(icon("outline").with_size(px(12.5)))
-                                    .child(t.status_toc),
+                                Button::new("footer-visual")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .text_size(px(ui - 1.5))
+                                    .text_color(rgb(if visual_active { p.accent } else { p.muted }))
+                                    .when(visual_active, |b| {
+                                        b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                    })
+                                    .tooltip(visual_tip)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                icon(if read_only { "read" } else { "edit" })
+                                                    .with_size(px(12.5)),
+                                            )
+                                            .child(visual_label),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        s.mindmap_open = false;
+                                        s.set_mode(false, read_only, w, c);
+                                    })),
                             )
-                            .on_click(cx.listener(move |s, _, _, c| {
-                                s.focus_mode = false;
-                                if s.prefs.toc_in_sidebar {
-                                    if s.sidebar && s.outline {
-                                        s.sidebar = false;
+                            .child(
+                                Button::new("footer-markmap")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .text_size(px(ui - 1.5))
+                                    .text_color(rgb(if mindmap_active {
+                                        p.accent
                                     } else {
-                                        s.sidebar = true;
-                                        s.outline = true;
-                                    }
-                                    s.session_changed();
-                                } else if wide_canvas {
-                                    s.toc_pinned = !s.toc_pinned;
-                                    s.toc_hover = false;
-                                } else {
-                                    s.toc_narrow_open = !s.toc_narrow_open;
-                                }
-                                c.notify();
-                            })),
-                    )
-                    .when(!read_only, |d| {
-                        d.child(
-                            Button::new("footer-source")
-                                .ghost()
-                                .cursor_pointer()
-                                .h(px(24.))
-                                .px(px(7.))
-                                .rounded(px(5.))
-                                .text_size(px(ui - 1.5))
-                                .text_color(rgb(if source_mode { p.accent } else { p.muted }))
-                                .when(source_mode, |b| {
-                                    b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
-                                })
-                                .tooltip(platform::labeled_shift_shortcut(
-                                    t.status_source_tooltip,
-                                    "M",
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(icon("code").with_size(px(12.5)))
-                                        .child(t.status_source_short),
+                                        p.muted
+                                    }))
+                                    .when(mindmap_active, |b| {
+                                        b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                    })
+                                    .tooltip(mm_tip)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(icon("diagram").with_size(px(12.5)))
+                                            .child(mm_label),
+                                    )
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        if !s.mindmap_open {
+                                            s.toggle_mindmap_view(w, c);
+                                        }
+                                    })),
+                            )
+                            .when(!read_only, |d| {
+                                d.child(
+                                    Button::new("footer-source")
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .rounded(px(5.))
+                                        .text_size(px(ui - 1.5))
+                                        .text_color(rgb(if source_active {
+                                            p.accent
+                                        } else {
+                                            p.muted
+                                        }))
+                                        .when(source_active, |b| {
+                                            b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                        })
+                                        .tooltip(platform::labeled_shift_shortcut(
+                                            t.status_source_tooltip,
+                                            "M",
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(icon("code").with_size(px(12.5)))
+                                                .child(t.status_source_short),
+                                        )
+                                        .on_click(cx.listener(|s, _, w, c| {
+                                            s.mindmap_open = false;
+                                            s.set_mode(true, false, w, c);
+                                        })),
                                 )
-                                .on_click(cx.listener(|s, _, w, c| {
-                                    if let Some(writer) = s.active_writer() {
-                                        let next = !writer.read(c).editor.source_mode();
-                                        s.set_mode(next, false, w, c);
-                                    }
-                                })),
-                        )
-                    })
+                            }),
+                    )
                     .child(div().flex_1())
                     // ── Right: quiet status (only when noteworthy) · words (+ doc info hover) · line (source mode only) ──
                     .when_some(quiet_status, |d, msg| {
@@ -3972,6 +4046,7 @@ impl Render for Workbench {
         let toc_inner_w = self.toc_width.clamp(toc_min_w, toc_max_w);
         let wide_canvas = target_canvas_w >= toc_inner_w + 620.0;
         let wide_toc_open = !self.prefs.toc_in_sidebar
+            && !self.mindmap_open
             && has_left_rail
             && !self.focus_mode
             && wide_canvas
@@ -3990,6 +4065,7 @@ impl Render for Workbench {
             .max(0.0)
         };
         let peek_open = !self.prefs.toc_in_sidebar
+            && !self.mindmap_open
             && has_left_rail
             && !self.focus_mode
             && !wide_toc_open
@@ -4332,6 +4408,10 @@ impl Render for Workbench {
                                 if phase != DispatchPhase::Capture || !ev.modifiers.secondary(cx) {
                                     return;
                                 }
+                                // Let the interactive Markmap canvas handle Ctrl/Cmd+Scroll zoom directly.
+                                if weak.read_with(cx, |s, _| s.mindmap_open).unwrap_or(false) {
+                                    return;
+                                }
                                 let is_ui_scale = ev.modifiers.alt;
                                 let step: Option<f32> = match ev.delta {
                                     ScrollDelta::Lines(lines) => {
@@ -4577,7 +4657,18 @@ impl Render for Workbench {
                                                 ),
                                         )
                                     })
-                                    .child(if let Some(writer) = writer {
+                                    .child(if self.mindmap_open
+                                        && writer.is_some()
+                                        && let Some(mv) = self.mindmap_view.clone()
+                                    {
+                                        self.sync_mindmap_view(cx);
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .child(mv)
+                                            .into_any_element()
+                                    } else if let Some(writer) = writer {
                                         div()
                                             .flex_1()
                                             .min_w_0()
@@ -4596,6 +4687,7 @@ impl Render for Workbench {
                                     })
                                     .when(
                                         !self.prefs.toc_in_sidebar
+                                            && !self.mindmap_open
                                             && has_left_rail
                                             && !self.focus_mode
                                             && !wide_toc_open

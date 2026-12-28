@@ -47,6 +47,8 @@ pub(super) fn collect_inline_spans_with_glossary(
                 code: false,
                 math: false,
                 math_delim: false,
+                kbd: false,
+                kbd_delim: false,
                 highlight: false,
                 link: false,
                 term: None,
@@ -145,6 +147,8 @@ pub(super) fn collect_inline_spans_with_glossary(
                 code: false,
                 math: false,
                 math_delim: false,
+                kbd: false,
+                kbd_delim: false,
                 highlight: false,
                 link: false,
                 term: None,
@@ -153,7 +157,109 @@ pub(super) fn collect_inline_spans_with_glossary(
             });
         }
     }
+    apply_inline_kbd_spans(&text, &mut spans);
     (text, spans)
+}
+
+/// Detect paired `<kbd>...</kbd>` tags across flattened inline spans (skipping code/math)
+/// so keyboard shortcuts render as crisp keycap pills in unfocused prose and table cells
+/// without mutating a single byte of the underlying Markdown.
+fn apply_inline_kbd_spans(text: &str, spans: &mut Vec<StyledSpan>) {
+    if !text.contains('<') {
+        return;
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("<kbd>") || !lower.contains("</kbd>") {
+        return;
+    }
+
+    // Build byte-offset ranges of existing spans to respect `code`/`math` boundaries.
+    let mut ranges: Vec<(usize, usize, StyledSpan)> = Vec::with_capacity(spans.len());
+    let mut off = 0usize;
+    for sp in spans.iter() {
+        let end = (off + sp.len).min(text.len());
+        ranges.push((off, end, sp.clone()));
+        off = end;
+    }
+
+    let is_protected = |byte_pos: usize| -> bool {
+        ranges
+            .iter()
+            .find(|(s, e, _)| byte_pos >= *s && byte_pos < *e)
+            .is_some_and(|(_, _, sp)| sp.code || sp.math)
+    };
+
+    // Find valid non-overlapping `<kbd>...</kbd>` byte ranges.
+    let mut kbd_ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel_open) = lower[search..].find("<kbd>") {
+        let open_start = search + rel_open;
+        let open_end = open_start + 5;
+        if is_protected(open_start) {
+            search = open_end;
+            continue;
+        }
+        let Some(rel_close) = lower[open_end..].find("</kbd>") else {
+            break;
+        };
+        let close_start = open_end + rel_close;
+        let close_end = close_start + 6;
+        let inner = &text[open_end..close_start];
+        if !inner.trim().is_empty()
+            && !inner.contains('\n')
+            && !lower[open_end..close_start].contains("<kbd>")
+        {
+            kbd_ranges.push((open_start, open_end, close_start, close_end));
+            search = close_end;
+        } else {
+            search = open_end;
+        }
+    }
+    if kbd_ranges.is_empty() {
+        return;
+    }
+
+    // Collect all cut boundaries (original span boundaries + kbd open/close boundaries).
+    let mut cuts: Vec<usize> = Vec::with_capacity(ranges.len() * 2 + kbd_ranges.len() * 4);
+    for (s, e, _) in &ranges {
+        cuts.push(*s);
+        cuts.push(*e);
+    }
+    for &(os, oe, cs, ce) in &kbd_ranges {
+        cuts.push(os);
+        cuts.push(oe);
+        cuts.push(cs);
+        cuts.push(ce);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out: Vec<StyledSpan> = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let seg_s = pair[0];
+        let seg_e = pair[1];
+        if seg_s >= seg_e {
+            continue;
+        }
+        let Some((_, _, base)) = ranges.iter().find(|(s, e, _)| seg_s >= *s && seg_e <= *e) else {
+            continue;
+        };
+        let mut sp = base.clone();
+        sp.len = seg_e - seg_s;
+        for &(os, oe, cs, ce) in &kbd_ranges {
+            if (seg_s >= os && seg_e <= oe) || (seg_s >= cs && seg_e <= ce) {
+                sp.kbd = true;
+                sp.kbd_delim = true;
+                break;
+            } else if seg_s >= oe && seg_e <= cs {
+                sp.kbd = true;
+                sp.kbd_delim = false;
+                break;
+            }
+        }
+        out.push(sp);
+    }
+    *spans = out;
 }
 
 pub(super) fn parse_hex_rgb(raw: &str) -> Option<u32> {
@@ -458,6 +564,76 @@ pub(super) fn render_inline_math_paragraph(
                 } else {
                     math_el
                 });
+            }
+            continue;
+        }
+
+        if sp.kbd {
+            let kbd_start = off;
+            let mut inner_text = String::new();
+            let mut saw_body = false;
+            while i < runs_spec.len() && runs_spec[i].kbd {
+                let is_delim = runs_spec[i].kbd_delim;
+                if saw_body && is_delim {
+                    // Consume closing `</kbd>` delimiter and stop so adjacent `<kbd>A</kbd><kbd>B</kbd>`
+                    // render as two separate keycap badges.
+                    off = (off + runs_spec[i].len).min(text.len());
+                    i += 1;
+                    break;
+                }
+                let seg_end = (off + runs_spec[i].len).min(text.len());
+                if !is_delim {
+                    saw_body = true;
+                    inner_text.push_str(&text[off..seg_end]);
+                }
+                off = seg_end;
+                i += 1;
+            }
+            u16_off += text[kbd_start..off].encode_utf16().count();
+            let kbd_match = local_matches
+                .iter()
+                .filter(|(r, _)| r.start < off && r.end > kbd_start)
+                .fold(None, |acc: Option<bool>, (_, active)| {
+                    Some(acc.unwrap_or(false) || *active)
+                });
+            if !inner_text.is_empty()
+                && let Some(cur) = lines.last_mut()
+            {
+                let bg = if let Some(is_active) = kbd_match {
+                    if is_active {
+                        p.search_active_match_bg()
+                    } else {
+                        p.search_match_bg()
+                    }
+                } else if selected {
+                    p.selection_bg()
+                } else if p.dark {
+                    rgb(p.rail).into()
+                } else {
+                    rgb(0xf6f8fa).into()
+                };
+                let keycap = div()
+                    .flex_shrink_0()
+                    .mx(px(2.))
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(5.))
+                    .bg(bg)
+                    .border_1()
+                    .border_b_2()
+                    .border_color(Hsla {
+                        a: if p.dark { 0.85 } else { 0.90 },
+                        ..rgb(p.edge).into()
+                    })
+                    .shadow_xs()
+                    .font_family(mono_font.clone())
+                    .text_size(px((fs_f32 * 0.82).clamp(10.5, 16.0)))
+                    .line_height(px((fs_f32 * 1.25).clamp(14.0, 22.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.ink))
+                    .child(inner_text)
+                    .into_any_element();
+                cur.push(keycap);
             }
             continue;
         }
@@ -1059,6 +1235,8 @@ pub(super) fn collect_code_spans(
             code: false,
             math: false,
             math_delim: false,
+            kbd: false,
+            kbd_delim: false,
             highlight: false,
             link: false,
             term: None,
@@ -1079,6 +1257,8 @@ pub(super) fn collect_code_spans(
                 code: false,
                 math: false,
                 math_delim: false,
+                kbd: false,
+                kbd_delim: false,
                 highlight: false,
                 link: false,
                 term: None,
@@ -1096,6 +1276,8 @@ pub(super) fn collect_code_spans(
                 code: false,
                 math: false,
                 math_delim: false,
+                kbd: false,
+                kbd_delim: false,
                 highlight: false,
                 link: false,
                 term: None,
@@ -1115,6 +1297,8 @@ pub(super) fn collect_code_spans(
             code: false,
             math: false,
             math_delim: false,
+            kbd: false,
+            kbd_delim: false,
             highlight: false,
             link: false,
             term: None,

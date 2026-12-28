@@ -267,6 +267,7 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
                 tag_name,
                 "pre"
                     | "code"
+                    | "kbd"
                     | "a"
                     | "svg"
                     | "math"

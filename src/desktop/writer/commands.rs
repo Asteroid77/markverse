@@ -285,7 +285,8 @@ impl Writer {
                     }
                     13 => self.prose.insert_math_block(),
                     14 => self.prose.insert_mermaid_block(),
-                    15 => {
+                    15 => self.prose.insert_markmap_block(),
+                    16 => {
                         self.slash = None;
                         self.after_prose_edit(window, cx);
                         cx.emit(Changed::PickChart);

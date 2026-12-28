@@ -2634,9 +2634,42 @@ pub(super) fn render_math_live_preview(
     .into_any_element()
 }
 
+fn needs_inline_math_scroll(raw: &str, node: &MathNode) -> bool {
+    if raw.len() > 64 {
+        return true;
+    }
+    fn has_wide_construct(n: &MathNode) -> bool {
+        match n {
+            MathNode::Matrix { .. } => true,
+            MathNode::Row(items) | MathNode::Substack(items) => {
+                items.iter().any(has_wide_construct)
+            }
+            MathNode::Frac { num, den } => has_wide_construct(num) || has_wide_construct(den),
+            MathNode::Sqrt { index, body } => {
+                index.as_deref().is_some_and(has_wide_construct) || has_wide_construct(body)
+            }
+            MathNode::Delimited { body, .. }
+            | MathNode::Accent { body, .. }
+            | MathNode::Styled { body, .. } => has_wide_construct(body),
+            MathNode::Script { base, sup, sub } => {
+                has_wide_construct(base)
+                    || sup.as_deref().is_some_and(has_wide_construct)
+                    || sub.as_deref().is_some_and(has_wide_construct)
+            }
+            MathNode::BigOp { sub, sup, .. } => {
+                sub.as_deref().is_some_and(has_wide_construct)
+                    || sup.as_deref().is_some_and(has_wide_construct)
+            }
+            _ => false,
+        }
+    }
+    has_wide_construct(node)
+}
+
 /// Render an inline math expression (`$ ... $`) as a compact 2D math box suitable
-/// for embedding inside a prose paragraph flow. Clamps to `max_w_full()` with
-/// horizontal scrolling if an individual inline formula is wider than the line.
+/// for embedding inside a prose paragraph flow. Normal inline formulas never clip
+/// or shrink (wrapping cleanly to the next line intact); only extra-wide formulas
+/// enable horizontal scrolling with vertical clearance for scripts/accents.
 pub(super) fn render_inline_math(
     id: usize,
     raw: &str,
@@ -2649,6 +2682,7 @@ pub(super) fn render_inline_math(
     if has_unknown_cmd(&ast) {
         return div()
             .id(("inline-math-scroll", id))
+            .flex_shrink_0()
             .max_w_full()
             .mx(px(3.))
             .px(px(4.))
@@ -2668,16 +2702,34 @@ pub(super) fn render_inline_math(
         display: false,
         force_style: None,
     };
-    div()
-        .id(("inline-math-scroll", id))
-        .max_w_full()
-        .overflow_x_scroll()
-        .mx(px(3.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .child(render_node(&ast, &ctx))
-        .into_any_element()
+    if needs_inline_math_scroll(raw, &ast) {
+        div()
+            .id(("inline-math-scroll", id))
+            .flex_shrink_0()
+            .max_w_full()
+            .overflow_x_scroll()
+            .mx(px(3.))
+            .px(px(2.))
+            .py(px((ctx.size * 0.28).max(3.0)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(render_node(&ast, &ctx))
+            .into_any_element()
+    } else {
+        // Keep `overflow: visible` + `flex_shrink_0()` so Taffy never squishes or clips
+        // superscripts/subscripts/italic overhangs; if tight, the whole formula wraps cleanly.
+        div()
+            .flex_shrink_0()
+            .mx(px(3.))
+            .pr(px(1.5))
+            .py(px(2.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(render_node(&ast, &ctx))
+            .into_any_element()
+    }
 }
 
 /// Render a standalone display math block (`$$ ... $$`) inside detached read-only

@@ -122,7 +122,17 @@ Prebuilt packages are published on [GitHub Releases](https://github.com/markvers
 | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (`arm64`) / Intel (`x64`) | `.dmg` Installer (recommended — drag `MarkVerse.app` into `Applications`) · `.zip` Portable / In-App Update Archive |
 | **Windows** | `x64` | `.exe` Installer · `.zip` Portable |
-| **Linux** | `x64` (Wayland / X11) | `.tar.gz` Archive |
+| **Linux** | `x64` (Wayland / X11) | `.tar.gz` Archive · [FlatPark (Flatpak)](https://flatpark.org/apps/dev.markverse.app/) |
+
+### Linux (Flatpak via FlatPark)
+
+```bash
+flatpak remote-add --if-not-exists --user flatpark https://dl.flatpark.org/flatpark.flatpakrepo
+flatpak install --user flatpark dev.markverse.app
+```
+
+> [!NOTE]
+> The [FlatPark](https://flatpark.org/apps/dev.markverse.app/) package downloads official GitHub Release archives directly and updates via `flatpak update`. If you install MarkVerse through FlatPark and encounter an issue, please report it to FlatPark first.
 
 ## Keyboard Shortcuts
 

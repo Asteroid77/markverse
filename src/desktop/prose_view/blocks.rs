@@ -110,43 +110,44 @@ pub(in crate::desktop) fn render_block_node(
             } else {
                 None
             };
-            let heading_body = if !editing_heading && has_inline_math {
-                render_inline_math_paragraph(
-                    writer,
-                    &text,
-                    &runs_spec,
-                    node_pos,
-                    content_start,
-                    font_size,
-                    line_height,
-                    weight,
-                    heading_color,
-                    false,
-                    p,
-                    cx,
-                )
-            } else {
-                TextBlockElement {
-                    writer: cx.entity(),
-                    layout: writer.prose_layout.clone(),
-                    content_start,
-                    content_end,
-                    text,
-                    runs_spec,
-                    placeholder,
-                    font_size,
-                    line_height,
-                    base_weight: weight,
-                    is_code: false,
-                    tabular_numerals: false,
-                    soft_wrap: true,
-                    gutter_width: px(0.),
-                    dimmed,
-                    align: TextAlign::Left,
-                    text_color: heading_color,
-                }
-                .into_any_element()
-            };
+            let heading_body =
+                if !editing_heading && (has_inline_math || runs_spec.iter().any(|sp| sp.kbd)) {
+                    render_inline_math_paragraph(
+                        writer,
+                        &text,
+                        &runs_spec,
+                        node_pos,
+                        content_start,
+                        font_size,
+                        line_height,
+                        weight,
+                        heading_color,
+                        false,
+                        p,
+                        cx,
+                    )
+                } else {
+                    TextBlockElement {
+                        writer: cx.entity(),
+                        layout: writer.prose_layout.clone(),
+                        content_start,
+                        content_end,
+                        text,
+                        runs_spec,
+                        placeholder,
+                        font_size,
+                        line_height,
+                        base_weight: weight,
+                        is_code: false,
+                        tabular_numerals: false,
+                        soft_wrap: true,
+                        gutter_width: px(0.),
+                        dimmed,
+                        align: TextAlign::Left,
+                        text_color: heading_color,
+                    }
+                    .into_any_element()
+                };
             div()
                 .w_full()
                 .mb(px(hm.margin_bottom))
@@ -248,7 +249,10 @@ pub(in crate::desktop) fn render_block_node(
                 );
             }
             let has_inline_math = runs_spec.iter().any(|sp| sp.math);
-            if !editing_para && inline_images.is_empty() && has_inline_math {
+            if !editing_para
+                && inline_images.is_empty()
+                && (has_inline_math || runs_spec.iter().any(|sp| sp.kbd))
+            {
                 return render_inline_math_paragraph(
                     writer,
                     &text,
@@ -800,6 +804,15 @@ pub(in crate::desktop) fn render_block_node(
                 && !editing_raw
                 && lang.eq_ignore_ascii_case("mermaid")
                 && let Some(preview) = crate::desktop::mermaid_preview::render_mermaid_preview(
+                    writer, &text, node_pos, p, cx,
+                )
+            {
+                return preview;
+            }
+            if raw_kind.is_none()
+                && !editing_raw
+                && lang.eq_ignore_ascii_case("markmap")
+                && let Some(preview) = crate::desktop::markmap_view::render_markmap_preview(
                     writer, &text, node_pos, p, cx,
                 )
             {

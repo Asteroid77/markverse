@@ -521,6 +521,20 @@ impl<'a> DocxBuilder<'a> {
             }
         }
 
+        // Markmap mindmap -> rasterize to crisp 2x PNG and embed directly!
+        if lang_token.eq_ignore_ascii_case("markmap") {
+            let light_palette = resolve_palette(0, false);
+            if let Some(png_bytes) = crate::desktop::markmap_view::rasterize_markmap_png(
+                code,
+                "Markmap",
+                crate::markmap::MarkmapLayoutMode::Right,
+                light_palette,
+            ) && self.embed_image_bytes(png_bytes, "png", "Markmap Mindmap", false)
+            {
+                return;
+            }
+        }
+
         // Math fenced block (` ```math ` / ` ```latex `) -> native editable OMML!
         if lang_token.eq_ignore_ascii_case("math") || lang_token.eq_ignore_ascii_case("latex") {
             let xml = omml::latex_to_omml_display_paragraph(code);

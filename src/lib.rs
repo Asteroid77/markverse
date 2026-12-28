@@ -10,6 +10,7 @@ pub mod export;
 pub mod graph;
 pub mod i18n;
 pub mod markdown;
+pub mod markmap;
 pub mod media;
 #[cfg(feature = "mermaid")]
 pub mod mermaid_layout;

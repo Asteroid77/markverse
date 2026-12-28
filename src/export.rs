@@ -193,7 +193,146 @@ fn split_highlight(text: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
+fn is_inline_br_html(raw: &str) -> bool {
+    let trimmed = raw.trim_ascii();
+    let Some(inner) = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let Some(rest) = inner
+        .get(..2)
+        .filter(|tag| tag.eq_ignore_ascii_case("br"))
+        .and_then(|_| inner.get(2..))
+    else {
+        return false;
+    };
+    let rest = rest.trim_ascii_start();
+    rest.is_empty() || rest == "/"
+}
+
+fn flush_heading_break(
+    heading_text: &mut String,
+    heading_break_pending: &mut bool,
+    next_text: &str,
+) {
+    if !*heading_break_pending || next_text.is_empty() {
+        return;
+    }
+    if !heading_text.is_empty()
+        && !heading_text.ends_with(char::is_whitespace)
+        && !next_text.starts_with(char::is_whitespace)
+    {
+        heading_text.push(' ');
+    }
+    *heading_break_pending = false;
+}
+
+fn push_hard_break(
+    body: &mut String,
+    in_heading: bool,
+    heading_text: &str,
+    heading_break_pending: &mut bool,
+) {
+    if in_heading && !heading_text.is_empty() && !heading_text.ends_with(char::is_whitespace) {
+        *heading_break_pending = true;
+    }
+    body.push_str("<br />\n");
+}
+
+fn split_inline_kbd(text: &str) -> Option<(&str, &str, &str)> {
+    if !text.contains('<') {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let open = lower.find("<kbd>")?;
+    let body_start = open + 5;
+    let rel_close = lower[body_start..].find("</kbd>")?;
+    let close = body_start + rel_close;
+    let inner = &text[body_start..close];
+    if inner.trim().is_empty() || inner.contains('\n') || lower[body_start..close].contains("<kbd>")
+    {
+        return None;
+    }
+    Some((&text[..open], inner, &text[close + 6..]))
+}
+
+fn split_inline_math_fallback(text: &str) -> Option<(&str, &str, bool, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'$';
+            let delim = if is_double { "$$" } else { "$" };
+            let dlen = delim.len();
+            let search_from = i + dlen;
+            if let Some(rel_end) = text[search_from..].find(delim) {
+                let inner = &text[search_from..search_from + rel_end];
+                let end_idx = search_from + rel_end + dlen;
+                let next_digit = text
+                    .get(end_idx..)
+                    .and_then(|r| r.chars().next())
+                    .is_some_and(|c| c.is_ascii_digit());
+                let has_tex = inner.contains('\\') || inner.contains('^') || inner.contains('_');
+                let valid = !inner.trim().is_empty()
+                    && (is_double
+                        || (!next_digit
+                            && ((!inner.starts_with(char::is_whitespace)
+                                && !inner.ends_with(char::is_whitespace))
+                                || has_tex)));
+                if valid {
+                    return Some((&text[..i], inner, is_double, &text[end_idx..]));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn push_text_with_highlights(out: &mut String, plain_out: Option<&mut String>, text: &str) {
+    // 1. Handle `<kbd>...</kbd>` that arrived inside `Event::Text` (e.g. escaped `\<kbd>` from visual editor).
+    if let Some((before, inner, after)) = split_inline_kbd(text) {
+        let mut plain_acc = plain_out;
+        if !before.is_empty() {
+            push_text_with_highlights(out, plain_acc.as_deref_mut(), before);
+        }
+        out.push_str("<kbd>");
+        out.push_str(&escape_html(inner));
+        out.push_str("</kbd>");
+        if let Some(p) = plain_acc.as_deref_mut() {
+            p.push_str(inner);
+        }
+        if !after.is_empty() {
+            push_text_with_highlights(out, plain_acc, after);
+        }
+        return;
+    }
+
+    // 2. Handle `$$...$$` / `$...$` that arrived inside `Event::Text` (e.g. escaped `\$\$121\$\$` from visual editor).
+    if let Some((before, inner, is_double, after)) = split_inline_math_fallback(text) {
+        let mut plain_acc = plain_out;
+        if !before.is_empty() {
+            push_text_with_highlights(out, plain_acc.as_deref_mut(), before);
+        }
+        if is_double && before.trim().is_empty() && after.trim().is_empty() {
+            out.push_str("<div class=\"math-block\">");
+            out.push_str(&latex_to_mathml(inner, true));
+            out.push_str("</div>");
+        } else {
+            out.push_str(&latex_to_mathml(inner, is_double));
+        }
+        if let Some(p) = plain_acc.as_deref_mut() {
+            p.push_str(inner);
+        }
+        if !after.is_empty() {
+            push_text_with_highlights(out, plain_acc, after);
+        }
+        return;
+    }
+
+    // 3. Handle `==highlight==` spans.
     let mut rest = text;
     let mut plain_acc = plain_out;
     while let Some((before, inner, after)) = split_highlight(rest) {
@@ -267,6 +406,7 @@ pub fn to_html_with_options(
     let mut toc: Vec<(u8, String, String)> = Vec::new();
     let mut heading_open: Option<(u8, usize)> = None;
     let mut heading_text = String::new();
+    let mut heading_break_pending = false;
     let mut heading_count = 0usize;
     let mut seen_slugs: HashMap<String, usize> = HashMap::new();
     let mut used_ids: HashSet<String> = HashSet::new();
@@ -288,7 +428,24 @@ pub fn to_html_with_options(
     let parser_opts = markdown::options() | Options::ENABLE_FOOTNOTES;
     let cjk_prep = crate::rich_editor::formats::preprocess_cjk_emphasis(source);
     let parse_src = cjk_prep.as_ref().map_or(source, |p| p.text.as_str());
-    for event in Parser::new_ext(parse_src, parser_opts) {
+    // Coalesce adjacent `Event::Text` chunks (pulldown_cmark splits text at every backslash
+    // escape such as `\<kbd>1212\</kbd>` or `\$\$121\$\$` emitted by the visual editor).
+    let mut coalesced: Vec<Event<'_>> = Vec::new();
+    for ev in Parser::new_ext(parse_src, parser_opts) {
+        if let Event::Text(next) = ev {
+            if let Some(Event::Text(prev)) = coalesced.last_mut() {
+                let mut combined = String::with_capacity(prev.len() + next.len());
+                combined.push_str(prev);
+                combined.push_str(&next);
+                *prev = pulldown_cmark::CowStr::Boxed(combined.into_boxed_str());
+                continue;
+            }
+            coalesced.push(Event::Text(next));
+        } else {
+            coalesced.push(ev);
+        }
+    }
+    for event in coalesced {
         if in_metadata_block {
             if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
                 in_metadata_block = false;
@@ -315,6 +472,27 @@ pub fn to_html_with_options(
                         mermaid_idx += 1;
                         body.push_str("<div class=\"mermaid-card\">");
                         body.push_str(&sanitize_mermaid_svg_with_prefix(&svg, Some(&prefix)));
+                        body.push_str("</div>\n");
+                    } else if lang_token.eq_ignore_ascii_case("markmap")
+                        && !code_buf.trim().is_empty()
+                    {
+                        let mp = crate::markmap::MarkmapPalette::from_theme(
+                            theme.paper,
+                            theme.rail,
+                            theme.ink,
+                            theme.muted,
+                            theme.edge,
+                            theme.accent,
+                            theme.dark,
+                        );
+                        let svg = crate::markmap::render_markmap_markdown_svg(
+                            &code_buf,
+                            "Markmap",
+                            crate::markmap::MarkmapLayoutMode::Right,
+                            mp,
+                        );
+                        body.push_str("<div class=\"mermaid-card\">");
+                        body.push_str(&svg);
                         body.push_str("</div>\n");
                     } else {
                         let lang_label = if lang_token.is_empty() {
@@ -407,6 +585,7 @@ pub fn to_html_with_options(
                     };
                     heading_open = Some((n, body.len()));
                     heading_text.clear();
+                    heading_break_pending = false;
                 }
                 Tag::BlockQuote(_) => body.push_str("<blockquote>"),
                 Tag::CodeBlock(kind) => {
@@ -517,6 +696,7 @@ pub fn to_html_with_options(
                             toc.push((n, id, heading_text.trim().to_owned()));
                         }
                         heading_text.clear();
+                        heading_break_pending = false;
                     }
                 }
                 TagEnd::BlockQuote(_) => body.push_str("</blockquote>\n"),
@@ -543,6 +723,7 @@ pub fn to_html_with_options(
                         p.strip(&text)
                     });
                 let heading_acc = if heading_open.is_some() {
+                    flush_heading_break(&mut heading_text, &mut heading_break_pending, &text);
                     Some(&mut heading_text)
                 } else {
                     None
@@ -551,6 +732,7 @@ pub fn to_html_with_options(
             }
             Event::Code(code) => {
                 if heading_open.is_some() {
+                    flush_heading_break(&mut heading_text, &mut heading_break_pending, &code);
                     heading_text.push_str(&code);
                 }
                 body.push_str("<code>");
@@ -590,8 +772,24 @@ pub fn to_html_with_options(
                 body.push_str("</div>\n");
             }
             Event::SoftBreak => body.push('\n'),
-            Event::HardBreak => body.push_str("<br />\n"),
-            Event::InlineHtml(raw) if is_safe_br_html(&raw) => body.push_str("<br />"),
+            Event::HardBreak => push_hard_break(
+                &mut body,
+                heading_open.is_some(),
+                &heading_text,
+                &mut heading_break_pending,
+            ),
+            Event::InlineHtml(html) if is_inline_br_html(&html) => push_hard_break(
+                &mut body,
+                heading_open.is_some(),
+                &heading_text,
+                &mut heading_break_pending,
+            ),
+            Event::InlineHtml(html) if html.trim().eq_ignore_ascii_case("<kbd>") => {
+                body.push_str("<kbd>");
+            }
+            Event::InlineHtml(html) if html.trim().eq_ignore_ascii_case("</kbd>") => {
+                body.push_str("</kbd>");
+            }
             Event::Rule => body.push_str("<hr />\n"),
             Event::TaskListMarker(checked) => {
                 body.push_str(if checked {
@@ -987,6 +1185,21 @@ code {{
   border-radius: 4px;
   overflow-wrap: anywhere;
 }}
+kbd {{
+  display: inline-block;
+  font-family: {code_font_stack};
+  font-size: 0.84em;
+  line-height: 1.25;
+  color: var(--ink);
+  background: var(--rail);
+  border: 1px solid var(--edge);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 1px 6px;
+  margin: 0 2px;
+  vertical-align: middle;
+  box-shadow: inset 0 -1px 0 var(--edge);
+}}
 .code-card {{
   margin: 1.25em 0;
   background: var(--rail);
@@ -1218,22 +1431,6 @@ fn normalized_url_scheme(raw: &str) -> String {
 fn has_scheme(normalized: &str) -> bool {
     let prefix = normalized.split(['/', '?', '#']).next().unwrap_or("");
     prefix.contains(':')
-}
-
-fn is_safe_br_html(raw: &str) -> bool {
-    let s = raw.trim();
-    let Some(inner) = s.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
-        return false;
-    };
-    let inner = inner.trim();
-    let Some(prefix) = inner.get(..2) else {
-        return false;
-    };
-    if !prefix.eq_ignore_ascii_case("br") {
-        return false;
-    }
-    let rest = inner.get(2..).unwrap_or("").trim();
-    rest.is_empty() || rest == "/"
 }
 
 fn sanitize_link_url(raw: &str) -> &str {
@@ -1804,7 +2001,16 @@ impl<'a> MathMlParser<'a> {
                 _ => break,
             }
         }
+        let is_big_op = matches!(
+            base.as_str(),
+            "<mo>∑</mo>" | "<mo>∏</mo>" | "<mo>⋃</mo>" | "<mo>⋂</mo>" | "<mo>lim</mo>"
+        );
         Some(match (sub, sup) {
+            (Some(lo), Some(hi)) if is_big_op => {
+                format!("<munderover>{base}{lo}{hi}</munderover>")
+            }
+            (Some(lo), None) if is_big_op => format!("<munder>{base}{lo}</munder>"),
+            (None, Some(hi)) if is_big_op => format!("<mover>{base}{hi}</mover>"),
             (Some(lo), Some(hi)) => format!("<msubsup>{base}{lo}{hi}</msubsup>"),
             (Some(lo), None) => format!("<msub>{base}{lo}</msub>"),
             (None, Some(hi)) => format!("<msup>{base}{hi}</msup>"),
@@ -1862,6 +2068,13 @@ impl<'a> MathMlParser<'a> {
             c if c.is_alphabetic() => {
                 self.bump();
                 Some(format!("<mi>{}</mi>", escape_html(&c.to_string())))
+            }
+            c @ ('(' | ')' | '[' | ']' | '|') => {
+                self.bump();
+                Some(format!(
+                    "<mo stretchy=\"false\">{}</mo>",
+                    escape_html(&c.to_string())
+                ))
             }
             c => {
                 self.bump();
@@ -2405,7 +2618,10 @@ mod tests {
     fn export_preserves_br_line_breaks_inside_tables() {
         let md = "| 标的 | 估值 |\n| --- | --- |\n| 安井 | 淡季底 16 倍<br />（旺季 20 倍+） |\n";
         let html = to_html("Table", md, ExportTheme::default());
-        assert!(html.contains("淡季底 16 倍<br />（旺季 20 倍+）"), "{html}");
+        assert!(
+            html.contains("淡季底 16 倍<br />\n（旺季 20 倍+）"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -2417,5 +2633,150 @@ mod tests {
         assert!(mml.contains("&#x23DF;"), "{mml}");
         assert!(mml.contains("每年涨20%"), "{mml}");
         assert!(!mml.contains(r"20\%"), "{mml}");
+    }
+
+    #[test]
+    fn export_renders_inline_br_in_tables_and_headings_without_allowing_raw_html() {
+        for valid in ["<br>", "<BR>", "<br/>", "<br />", "<br\t/>", "<br >"] {
+            assert!(is_inline_br_html(valid), "expected valid br tag: {valid:?}");
+        }
+        for rejected in [
+            "</br>",
+            "<br onclick=\"alert(1)\">",
+            "<br/onload=alert(1)>",
+            "<br / >",
+            "<br//>",
+            "<break>",
+            "<中>",
+            "<b中>",
+            "<br中>",
+        ] {
+            assert!(
+                !is_inline_br_html(rejected),
+                "expected rejected raw html tag: {rejected:?}"
+            );
+        }
+
+        let md = "# Title<br>Subtitle\n\n## Spaced<br> Subtitle\n\n## Pre <br>Spaced\n\n## Mark<br>==Sub==\n\n## <br>Leading\n\n## Trailing<br>\n\n### Multi<br><br />`Code`\n\n| Col1<br>Unit | Col2 |\n| --- | --- |\n| Line 1<br>Line 2 | A<br />B<br/>C |\n\nInline `<br>` stays escaped; First<BR>Second.\n\nSafe<br onclick=\"alert(1)\">text <script>alert(2)</script>\n";
+        let html = to_html("breaks.md", md, ExportTheme::default());
+        assert!(
+            html.contains("<h1 id=\"title-subtitle\">Title<br />\nSubtitle</h1>"),
+            "expected heading line break and spaced slug in HTML: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#title-subtitle\">Title Subtitle</a>"),
+            "expected spaced TOC label for multi-line heading: {html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"spaced-subtitle\">Spaced<br />\n Subtitle</h2>"),
+            "expected single hyphen when <br> is followed by space: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#spaced-subtitle\">Spaced Subtitle</a>"),
+            "expected no double space in TOC when <br> is followed by space: {html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"pre-spaced\">Pre <br />\nSpaced</h2>"),
+            "expected single hyphen when <br> is preceded by space: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#pre-spaced\">Pre Spaced</a>"),
+            "expected no double space in TOC when <br> is preceded by space: {html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"mark-sub\">Mark<br />\n<mark>Sub</mark></h2>"),
+            "expected heading <br> before highlight to separate slug and preserve <mark>: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#mark-sub\">Mark Sub</a>"),
+            "expected spaced TOC label before highlight: {html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"leading\"><br />\nLeading</h2>"),
+            "expected leading <br> not to corrupt heading slug: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#leading\">Leading</a>"),
+            "expected leading <br> omitted from TOC text: {html}"
+        );
+        assert!(
+            html.contains("<h2 id=\"trailing\">Trailing<br />\n</h2>"),
+            "expected trailing <br> not to corrupt heading slug: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#trailing\">Trailing</a>"),
+            "expected trailing <br> trimmed in TOC: {html}"
+        );
+        assert!(
+            html.contains("<h3 id=\"multi-code\">Multi<br />\n<br />\n<code>Code</code></h3>"),
+            "expected consecutive <br> before inline code to produce single space: {html}"
+        );
+        assert!(
+            html.contains("<a href=\"#multi-code\">Multi Code</a>"),
+            "expected consecutive <br> collapsed to single space in TOC: {html}"
+        );
+        assert!(
+            html.contains("<th>Col1<br />\nUnit</th>"),
+            "expected table header cell <br> rendered in HTML: {html}"
+        );
+        assert!(
+            html.contains("<td>Line 1<br />\nLine 2</td>"),
+            "expected table cell <br> rendered in HTML: {html}"
+        );
+        assert!(
+            html.contains("<td>A<br />\nB<br />\nC</td>"),
+            "expected <br /> and <br/> rendered in HTML: {html}"
+        );
+        assert!(
+            html.contains("<code>&lt;br&gt;</code>"),
+            "code span <br> must remain escaped: {html}"
+        );
+        assert!(
+            html.contains("First<br />\nSecond."),
+            "case-insensitive inline <BR> should render as break: {html}"
+        );
+        let article_start = html.find("<article>").unwrap();
+        let article_end = html.find("</article>").unwrap();
+        let article = &html[article_start..article_end];
+        assert!(
+            article.contains("<p>Safetext "),
+            "attributed <br> tag must be stripped rather than converted to <br />: {article}"
+        );
+        assert!(!article.contains("Safe<br"));
+        assert!(!article.contains("onclick="));
+        assert!(!article.contains("alert(1)"));
+        assert!(!article.contains("<script"));
+        assert!(!article.contains("</script>"));
+    }
+
+    #[test]
+    fn export_renders_escaped_kbd_and_display_math_from_visual_editor() {
+        let md = r"按 \<kbd\>Ctrl\</kbd\> + \<kbd\>Enter\</kbd\> 发送
+
+\$\$121\$\$
+
+$$R_n(x) = \frac{f^{(n+1)}(\xi)}{(n+1)!} \prod_{i=0}^{n}(x - x_i)$$";
+        let html = to_html("KbdMath", md, ExportTheme::default());
+        let article = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
+        assert!(
+            article.contains("<kbd>Ctrl</kbd>") && article.contains("<kbd>Enter</kbd>"),
+            "escaped <kbd> from visual editor must render as keycaps: {article}"
+        );
+        assert!(
+            !article.contains("&lt;kbd&gt;"),
+            "escaped <kbd> should not leak as raw text: {article}"
+        );
+        assert!(
+            article.contains("<mn>121</mn>") && !article.contains("$$121$$"),
+            "escaped $$121$$ must render as MathML: {article}"
+        );
+        assert!(
+            article.contains("<mo stretchy=\"false\">(</mo>"),
+            "ordinary parentheses must not stretch to neighboring fraction height: {article}"
+        );
+        assert!(
+            article.contains("<munderover><mo>∏</mo>"),
+            "product operator limits must stack above/below: {article}"
+        );
     }
 }

@@ -567,6 +567,55 @@ pub(in crate::desktop) fn render_slash_preview_card(
                     ),
             )
             .into_any_element(),
+        // 15: Markmap mindmap
+        15 => {
+            let branch_node = |color: u32, bar_w: f32| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().w(px(10.)).h(px(1.5)).bg(rgb(color)))
+                    .child(
+                        div()
+                            .h(px(13.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .bg(rgb(sp.rail))
+                            .border_1()
+                            .border_color(rgb(color))
+                            .flex()
+                            .items_center()
+                            .child(ink_bar(bar_w, 3.5, 0.42)),
+                    )
+            };
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .h(px(20.))
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .bg(rgb(sp.accent))
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(22.)).h(px(4.)).rounded_full().bg(rgb(0xFFFFFF))),
+                )
+                .child(div().w(px(10.)).h(px(1.5)).bg(rgb(sp.accent)))
+                .child(div().w(px(1.5)).h(px(34.)).bg(rgb(sp.edge)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(branch_node(sp.accent, 26.))
+                        .child(branch_node(if sp.dark { 0x60A5FA } else { 0x2563EB }, 32.))
+                        .child(branch_node(if sp.dark { 0x34D399 } else { 0x059669 }, 22.)),
+                )
+                .into_any_element()
+        }
         // 10: Table
         _ => div()
             .w_full()
