@@ -241,7 +241,98 @@ fn push_hard_break(
     body.push_str("<br />\n");
 }
 
+fn split_inline_kbd(text: &str) -> Option<(&str, &str, &str)> {
+    if !text.contains('<') {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let open = lower.find("<kbd>")?;
+    let body_start = open + 5;
+    let rel_close = lower[body_start..].find("</kbd>")?;
+    let close = body_start + rel_close;
+    let inner = &text[body_start..close];
+    if inner.trim().is_empty() || inner.contains('\n') || lower[body_start..close].contains("<kbd>")
+    {
+        return None;
+    }
+    Some((&text[..open], inner, &text[close + 6..]))
+}
+
+fn split_inline_math_fallback(text: &str) -> Option<(&str, &str, bool, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'$';
+            let delim = if is_double { "$$" } else { "$" };
+            let dlen = delim.len();
+            let search_from = i + dlen;
+            if let Some(rel_end) = text[search_from..].find(delim) {
+                let inner = &text[search_from..search_from + rel_end];
+                let end_idx = search_from + rel_end + dlen;
+                let next_digit = text
+                    .get(end_idx..)
+                    .and_then(|r| r.chars().next())
+                    .is_some_and(|c| c.is_ascii_digit());
+                let has_tex = inner.contains('\\') || inner.contains('^') || inner.contains('_');
+                let valid = !inner.trim().is_empty()
+                    && (is_double
+                        || (!next_digit
+                            && ((!inner.starts_with(char::is_whitespace)
+                                && !inner.ends_with(char::is_whitespace))
+                                || has_tex)));
+                if valid {
+                    return Some((&text[..i], inner, is_double, &text[end_idx..]));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn push_text_with_highlights(out: &mut String, plain_out: Option<&mut String>, text: &str) {
+    // 1. Handle `<kbd>...</kbd>` that arrived inside `Event::Text` (e.g. escaped `\<kbd>` from visual editor).
+    if let Some((before, inner, after)) = split_inline_kbd(text) {
+        let mut plain_acc = plain_out;
+        if !before.is_empty() {
+            push_text_with_highlights(out, plain_acc.as_deref_mut(), before);
+        }
+        out.push_str("<kbd>");
+        out.push_str(&escape_html(inner));
+        out.push_str("</kbd>");
+        if let Some(p) = plain_acc.as_deref_mut() {
+            p.push_str(inner);
+        }
+        if !after.is_empty() {
+            push_text_with_highlights(out, plain_acc, after);
+        }
+        return;
+    }
+
+    // 2. Handle `$$...$$` / `$...$` that arrived inside `Event::Text` (e.g. escaped `\$\$121\$\$` from visual editor).
+    if let Some((before, inner, is_double, after)) = split_inline_math_fallback(text) {
+        let mut plain_acc = plain_out;
+        if !before.is_empty() {
+            push_text_with_highlights(out, plain_acc.as_deref_mut(), before);
+        }
+        if is_double && before.trim().is_empty() && after.trim().is_empty() {
+            out.push_str("<div class=\"math-block\">");
+            out.push_str(&latex_to_mathml(inner, true));
+            out.push_str("</div>");
+        } else {
+            out.push_str(&latex_to_mathml(inner, is_double));
+        }
+        if let Some(p) = plain_acc.as_deref_mut() {
+            p.push_str(inner);
+        }
+        if !after.is_empty() {
+            push_text_with_highlights(out, plain_acc, after);
+        }
+        return;
+    }
+
+    // 3. Handle `==highlight==` spans.
     let mut rest = text;
     let mut plain_acc = plain_out;
     while let Some((before, inner, after)) = split_highlight(rest) {
@@ -1818,7 +1909,16 @@ impl<'a> MathMlParser<'a> {
                 _ => break,
             }
         }
+        let is_big_op = matches!(
+            base.as_str(),
+            "<mo>∑</mo>" | "<mo>∏</mo>" | "<mo>⋃</mo>" | "<mo>⋂</mo>" | "<mo>lim</mo>"
+        );
         Some(match (sub, sup) {
+            (Some(lo), Some(hi)) if is_big_op => {
+                format!("<munderover>{base}{lo}{hi}</munderover>")
+            }
+            (Some(lo), None) if is_big_op => format!("<munder>{base}{lo}</munder>"),
+            (None, Some(hi)) if is_big_op => format!("<mover>{base}{hi}</mover>"),
             (Some(lo), Some(hi)) => format!("<msubsup>{base}{lo}{hi}</msubsup>"),
             (Some(lo), None) => format!("<msub>{base}{lo}</msub>"),
             (None, Some(hi)) => format!("<msup>{base}{hi}</msup>"),
@@ -1876,6 +1976,13 @@ impl<'a> MathMlParser<'a> {
             c if c.is_alphabetic() => {
                 self.bump();
                 Some(format!("<mi>{}</mi>", escape_html(&c.to_string())))
+            }
+            c @ ('(' | ')' | '[' | ']' | '|') => {
+                self.bump();
+                Some(format!(
+                    "<mo stretchy=\"false\">{}</mo>",
+                    escape_html(&c.to_string())
+                ))
             }
             c => {
                 self.bump();
