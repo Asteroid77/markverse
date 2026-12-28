@@ -525,7 +525,7 @@ impl Element for Surface {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Vec<Row> {
         let mut rows = state.borrow().clone();
@@ -544,11 +544,14 @@ impl Element for Surface {
                 });
             writer.layout = rows.clone();
             writer.bounds = bounds;
+            let layout_scroll_y = f32::from(-writer.scroll.offset().y);
+            writer.source_layout_scroll_y = layout_scroll_y;
             // Child controls use the measured text geometry. Schedule their
             // next frame immediately after reflow rather than waiting for blink.
             if controls_changed {
                 cx.notify();
             }
+            let mut scrolled_for_reveal = false;
             if writer.reveal {
                 if let Some(caret) = writer.caret(writer.editor.selection().head) {
                     let viewport = writer.scroll.bounds();
@@ -563,8 +566,7 @@ impl Element for Surface {
                         let target_y = (caret_content_y - view_h * 0.42).clamp(0.0, max_y);
                         writer.start_smooth_scroll(target_y, cx);
                     } else if view_h > 40.0 {
-                        let margin_top = 36.0_f32;
-                        let margin_bottom = (view_h * 0.22).clamp(48.0, 120.0);
+                        let (margin_top, margin_bottom) = super::reveal_scroll_margins(view_h);
                         let caret_h = f32::from(caret.size.height);
                         if caret_content_y < old_scroll + margin_top {
                             new_scroll = Some((caret_content_y - margin_top).clamp(0.0, max_y));
@@ -577,6 +579,9 @@ impl Element for Surface {
                     }
                     if let Some(target_y) = new_scroll {
                         writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                        if (target_y - old_scroll).abs() >= 0.5 {
+                            scrolled_for_reveal = true;
+                        }
                         if writer.source_virtual.borrow().is_virtualized()
                             && (target_y - old_scroll).abs() >= 120.0
                         {
@@ -585,6 +590,24 @@ impl Element for Surface {
                     }
                 }
                 writer.reveal = false;
+            }
+            let ime_anchor_pos = writer
+                .editor
+                .marked_range()
+                .map_or(writer.editor.selection().head, |m| m.start);
+            if !writer.read_only
+                && writer.caret_placed
+                && writer.focus.is_focused(window)
+                && let Some(raw_bounds) = writer.caret(ime_anchor_pos)
+            {
+                let cur_scroll_y = f32::from(-writer.scroll.offset().y);
+                let bounds =
+                    super::shift_ime_bounds_for_scroll(raw_bounds, layout_scroll_y, cur_scroll_y);
+                let scroll_changed =
+                    scrolled_for_reveal || (cur_scroll_y - layout_scroll_y).abs() >= 0.5;
+                if writer.sync_ime_after_prepaint(bounds, cur_scroll_y, scroll_changed, window) {
+                    cx.notify();
+                }
             }
         });
         rows
@@ -1177,15 +1200,21 @@ pub(super) fn selection_rects(rows: &[Row], range: Range<usize>) -> Vec<Bounds<P
             .shape
             .position_for_index(end - row.range.start, row.line_height)
             .unwrap_or_default();
-        let mut y = a.y;
-        while y <= b.y {
-            let x = if y == a.y { a.x } else { px(0.) };
-            let right = if y == b.y { b.x } else { row.shape.width() };
+        let lh = f32::from(row.line_height).max(1.0);
+        let start_row = (f32::from(a.y) / lh).round().max(0.0) as usize;
+        let end_row = (f32::from(b.y) / lh).round().max(0.0) as usize;
+        for row_idx in start_row..=end_row {
+            let y = row.line_height * (row_idx as f32);
+            let x = if row_idx == start_row { a.x } else { px(0.) };
+            let right = if row_idx == end_row {
+                b.x
+            } else {
+                row.shape.width()
+            };
             rects.push(Bounds::new(
                 row.origin + point(x, y),
                 size((right - x).max(px(2.)), row.line_height),
             ));
-            y += row.line_height;
         }
     }
     rects

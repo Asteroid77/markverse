@@ -1668,3 +1668,134 @@ fn drawer_and_term_links_edit_attach_paste_and_inline_replace_cleanly() {
         "[季节性规律（A股）](drawer:camp-seasonal)"
     );
 }
+
+#[test]
+fn duplicate_preedit_string_does_not_bump_revision() {
+    let mut eng = ProseEngine::from_markdown("正文开头\n");
+    assert!(eng.set_text_selection(5, 5));
+    eng.set_preedit("a s d");
+    let rev_after_first = eng.revision();
+    let pre_first = eng.preedit().expect("active preedit").clone();
+    assert_eq!(pre_first.text, "a s d");
+
+    // Identical repeated `preedit_string` from KWin/fcitx5 must be a no-op.
+    eng.set_preedit("a s d");
+    assert_eq!(eng.revision(), rev_after_first);
+    assert_eq!(eng.preedit().unwrap().to, pre_first.to);
+
+    // Distinct preedit update still advances revision normally.
+    eng.set_preedit("a s da");
+    assert!(eng.revision() > rev_after_first);
+    assert_eq!(eng.preedit().unwrap().text, "a s da");
+}
+
+#[test]
+fn manual_wrapping_existing_text_with_auto_pairs_closes_immediately() {
+    // 1. Inline code: type `1`, insert `` ` `` before `1`, then type `` ` `` after `1`.
+    let mut code = ProseEngine::from_markdown("1");
+    code.set_auto_pairs(true);
+    assert!(code.set_text_selection(1, 1));
+    assert!(code.insert_text("`"));
+    assert_eq!(code.doc().text_content(), "`1");
+    assert!(code.set_text_selection(3, 3));
+    assert!(code.insert_text("`"));
+    assert_eq!(code.doc().text_content(), "1");
+    assert_eq!(code.to_markdown().trim(), "`1`");
+
+    // 2. Italic: type `1`, insert `*` before `1`, then type `*` after `1`.
+    let mut italic = ProseEngine::from_markdown("1");
+    italic.set_auto_pairs(true);
+    assert!(italic.set_text_selection(1, 1));
+    assert!(italic.insert_text("*"));
+    assert_eq!(italic.doc().text_content(), "*1");
+    assert!(italic.set_text_selection(3, 3));
+    assert!(italic.insert_text("*"));
+    assert_eq!(italic.doc().text_content(), "1");
+    assert_eq!(italic.to_markdown().trim(), "*1*");
+
+    // 3. Bold: type `1`, insert `**` before `1`, then type `**` after `1`.
+    let mut bold = ProseEngine::from_markdown("1");
+    bold.set_auto_pairs(true);
+    assert!(bold.set_text_selection(1, 1));
+    assert!(bold.insert_text("*"));
+    assert!(bold.insert_text("*"));
+    assert_eq!(bold.doc().text_content(), "**1");
+    assert!(bold.set_text_selection(4, 4));
+    assert!(bold.insert_text("*"));
+    assert_eq!(bold.doc().text_content(), "**1*");
+    assert!(bold.insert_text("*"));
+    assert_eq!(bold.doc().text_content(), "1");
+    assert_eq!(bold.to_markdown().trim(), "**1**");
+
+    // 4. Strike & Highlight: type `1`, insert `~~`/`==` before `1`, then close after `1`.
+    for (ch, expected) in [("~", "~~1~~"), ("=", "==1==")] {
+        let mut eng = ProseEngine::from_markdown("1");
+        eng.set_auto_pairs(true);
+        assert!(eng.set_text_selection(1, 1));
+        assert!(eng.insert_text(ch));
+        assert!(eng.insert_text(ch));
+        assert!(eng.set_text_selection(4, 4));
+        assert!(eng.insert_text(ch));
+        assert!(eng.insert_text(ch));
+        assert_eq!(eng.doc().text_content(), "1");
+        assert_eq!(eng.to_markdown().trim(), expected);
+    }
+
+    // 5. Negative guard: `2 * 3 ` (space after `*`) still auto-pairs a fresh `*` cleanly.
+    assert_eq!(
+        ProseEngine::from_markdown("2 * 3 ").doc().text_content(),
+        "2 * 3"
+    );
+    let mut math_like = ProseEngine::from_markdown("");
+    math_like.set_auto_pairs(true);
+    assert!(math_like.insert_text("2 * 3 "));
+    assert_eq!(math_like.doc().text_content(), "2 * 3 ");
+    assert!(math_like.insert_text("*"));
+    assert_eq!(math_like.doc().text_content(), "2 * 3 **");
+}
+
+#[test]
+fn auto_pairs_handles_triple_markers_equals_escapes_and_non_firing_leave() {
+    // 1. Typing `***` at paragraph start collapses trailing `**` instead of leaving `****`.
+    let mut hr = ProseEngine::from_markdown("");
+    hr.set_auto_pairs(true);
+    assert!(hr.insert_text("*"));
+    assert!(hr.insert_text("*"));
+    assert!(hr.insert_text("*"));
+    assert_eq!(hr.doc().text_content(), "***");
+
+    // 2. Typing `~~~` at paragraph start collapses trailing `~~` instead of leaving `~~~~`.
+    let mut fence = ProseEngine::from_markdown("");
+    fence.set_auto_pairs(true);
+    assert!(fence.insert_text("~"));
+    assert!(fence.insert_text("~"));
+    assert!(fence.insert_text("~"));
+    assert_eq!(fence.doc().text_content(), "~~~");
+
+    // 3. Typing `=` immediately before an existing single `=` inserts `=` instead of swallowing it.
+    let mut eq = ProseEngine::from_markdown("x = 1");
+    eq.set_auto_pairs(true);
+    let before_eq = 1 + "x ".len();
+    assert!(eq.set_text_selection(before_eq, before_eq));
+    assert!(eq.insert_text("="));
+    assert_eq!(eq.doc().text_content(), "x == 1");
+
+    // 4. Double backslash `\\` followed by `*` is NOT escaped, so `*` still pairs normally.
+    let mut esc = ProseEngine::from_markdown("");
+    esc.set_auto_pairs(true);
+    assert!(esc.insert_text(r"\\"));
+    assert!(esc.insert_text("*"));
+    assert_eq!(esc.doc().text_content(), r"\\**");
+
+    // 5. Leaving a raw `**...**` pair whose InputRule does NOT fire (e.g. `a**bold**b`)
+    // must NOT subtract 4 from the target caret or trap the cursor inside the pair.
+    let mut non_firing = ProseEngine::from_markdown("");
+    non_firing.set_auto_pairs(false);
+    assert!(non_firing.insert_text("a**bold**b"));
+    non_firing.set_auto_pairs(true);
+    let inside = 1 + "a**bo".len();
+    let end = 1 + "a**bold**b".len();
+    assert!(non_firing.set_text_selection(inside, inside));
+    assert!(non_firing.set_text_selection(end, end));
+    assert_eq!(non_firing.selection().head(), end);
+}

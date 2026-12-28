@@ -5,6 +5,85 @@ use super::{Changed, Writer};
 use crate::document::{Selection, utf16_to_byte};
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
+use std::sync::OnceLock;
+
+fn ime_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MARKVERSE_DEBUG_IME")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn ime_rect_key(bounds: Bounds<Pixels>) -> (i32, i32, i32, i32) {
+    (
+        f32::from(bounds.origin.x) as i32,
+        f32::from(bounds.origin.y) as i32,
+        f32::from(bounds.size.width) as i32,
+        f32::from(bounds.size.height) as i32,
+    )
+}
+
+pub(in crate::desktop) fn shift_ime_bounds_for_scroll(
+    mut bounds: Bounds<Pixels>,
+    captured_scroll_y: f32,
+    cur_scroll_y: f32,
+) -> Bounds<Pixels> {
+    let delta = cur_scroll_y - captured_scroll_y;
+    if delta.abs() >= 0.01 {
+        bounds.origin.y -= px(delta);
+    }
+    bounds
+}
+
+/// Shared top/bottom comfort margins (in px) used by both prose/source `reveal`
+/// autoscrolling and IME pending-scroll deferral.
+pub(in crate::desktop) fn reveal_scroll_margins(view_h: f32) -> (f32, f32) {
+    (36.0, (view_h * 0.22).clamp(48.0, 120.0))
+}
+
+impl Writer {
+    /// Synchronize post-layout IME cursor coordinates with Wayland/X11/OS text
+    /// services once a frame's blocks/rows have been laid out. Returns `true`
+    /// when a scroll jump occurred this frame and the caller should schedule a
+    /// post-scroll repaint via `cx.notify()`.
+    pub(in crate::desktop) fn sync_ime_after_prepaint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cur_scroll_y: f32,
+        scroll_changed: bool,
+        window: &mut Window,
+    ) -> bool {
+        let viewport = self.scroll.bounds();
+        let in_viewport = bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom();
+        if in_viewport {
+            self.last_ime_bounds = Some((cur_scroll_y, bounds));
+        }
+        if scroll_changed || self.scroll_anim.is_some() || self.dragging {
+            // Scroll or drag is still settling: defer `invalidate_character_coordinates`
+            // until the post-scroll frame lays out so Wayland never sees a pre-scroll
+            // downward flash before snapping back up.
+            self.ime_coords_dirty = true;
+            return scroll_changed;
+        }
+        if in_viewport {
+            let key = ime_rect_key(bounds);
+            if self.ime_coords_dirty || self.last_sent_ime_rect != Some(key) {
+                self.ime_coords_dirty = false;
+                self.last_sent_ime_rect = Some(key);
+                if ime_debug_enabled() {
+                    eprintln!("[ime] post-prepaint invalidate -> {:?}", key);
+                }
+                window.invalidate_character_coordinates();
+            }
+        } else {
+            // Caret scrolled off screen; mark dirty so it resyncs when visible again.
+            self.ime_coords_dirty = true;
+        }
+        false
+    }
+}
 
 impl EntityInputHandler for Writer {
     fn text_for_range(
@@ -56,6 +135,7 @@ impl EntityInputHandler for Writer {
         cx: &mut Context<Self>,
     ) {
         self.caret_placed = true;
+        self.caret_downstream = true;
         if self.is_prose_mode() {
             if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
                 let a = (start + range.start).min(end);
@@ -96,6 +176,7 @@ impl EntityInputHandler for Writer {
             .map(|r| self.editor.utf16_range(r))
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preedit_anchor_bounds = None;
         if self.is_prose_mode() {
             self.prose.cancel_preedit();
             if self.slash_resume {
@@ -126,6 +207,7 @@ impl EntityInputHandler for Writer {
             return;
         }
         self.caret_placed = true;
+        self.caret_downstream = true;
         self.selected_image = None;
         self.table_multi_select = None;
         if let Some(mut ghost) = self.ghost_ink.take() {
@@ -156,6 +238,7 @@ impl EntityInputHandler for Writer {
             return;
         }
         if self.is_prose_mode() {
+            self.preedit_anchor_bounds = None;
             let trigger = text == "/" && self.prose.can_open_slash();
             let had_preedit = self.prose.preedit().is_some();
             if had_preedit {
@@ -233,9 +316,21 @@ impl EntityInputHandler for Writer {
             return;
         }
         self.caret_placed = true;
+        self.caret_downstream = true;
         if self.is_prose_mode() {
+            // Wayland compositors (e.g. KWin + fcitx5) often re-emit identical
+            // `preedit_string` frames; skip redundant `changed()` / `reveal` work.
+            if !text.is_empty()
+                && self
+                    .prose
+                    .preedit()
+                    .is_some_and(|p| p.text == text && self.prose.selection().head() == p.to)
+            {
+                return;
+            }
+            let starting_preedit = self.prose.preedit().is_none();
             if let Some(r) = range
-                && self.prose.preedit().is_none()
+                && starting_preedit
                 && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
             {
                 let a = (start + r.start).min(end);
@@ -244,6 +339,27 @@ impl EntityInputHandler for Writer {
                 if cur.anchor() != a || cur.head() != b {
                     self.prose.set_text_selection(a, b);
                 }
+            }
+            if starting_preedit && !text.is_empty() {
+                let cur_scroll_y = f32::from(-self.scroll.offset().y);
+                let anchor_pos = self.prose.selection().from();
+                let anchor = self
+                    .prose_layout
+                    .borrow()
+                    .exact_ime_line_bounds_at_scroll(
+                        anchor_pos,
+                        self.caret_downstream,
+                        cur_scroll_y,
+                    )
+                    .or_else(|| {
+                        self.last_ime_bounds
+                            .map(|(sy, b)| shift_ime_bounds_for_scroll(b, sy, cur_scroll_y))
+                    });
+                if let Some(b) = anchor {
+                    self.preedit_anchor_bounds = Some((anchor_pos, cur_scroll_y, b));
+                }
+            } else if text.is_empty() {
+                self.preedit_anchor_bounds = None;
             }
             self.prose.set_preedit(text);
             self.slash_resume |= self.slash.is_some();
@@ -266,28 +382,187 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let fallback = || Bounds::new(bounds.origin, size(px(1.5), px(22.)));
+        let cur_scroll_y = f32::from(-self.scroll.offset().y);
+        let fallback = || {
+            self.last_ime_bounds
+                .map(|(sy, b)| shift_ime_bounds_for_scroll(b, sy, cur_scroll_y))
+                .unwrap_or_else(|| Bounds::new(bounds.origin, size(px(1.5), px(22.))))
+        };
         if self.is_prose_mode() {
-            let target = if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
-                if let Some(pre) = self.prose.preedit() {
-                    let req = (start + range.start).clamp(start, end);
-                    req.clamp(pre.from, pre.to)
-                } else if range.start > 0 || range.end > 0 {
-                    (start + range.start).clamp(start, end)
+            let layout = self.prose_layout.borrow();
+            if let Some(pre) = self.prose.preedit() {
+                // On Wayland (`zwp_text_input_v3::Event::Done`), GPUI queries candidate bounds
+                // synchronously right after `SetMarkedText`, BEFORE the next frame lays out
+                // the updated preedit string. Gate freshness on `layout_prose_rev == revision()`
+                // (not just `contains_pos`, which false-positives mid-paragraph) and apply live
+                // scroll-delta compensation so coordinates never flash to stale lines or old
+                // scroll positions.
+                let fresh = layout.is_fresh_for_pos(self.prose.revision(), pre.to);
+                let locked_anchor = self
+                    .preedit_anchor_bounds
+                    .filter(|(pos, _, _)| *pos == pre.from)
+                    .map(|(_, sy, b)| shift_ime_bounds_for_scroll(b, sy, cur_scroll_y));
+                let result = if fresh {
+                    let target = self
+                        .prose
+                        .active_textblock_snapshot()
+                        .map(|(start, end, _)| {
+                            (start + range.start)
+                                .clamp(start, end)
+                                .clamp(pre.from, pre.to)
+                        })
+                        .unwrap_or(pre.from);
+                    layout
+                        .exact_ime_line_bounds_at_scroll(
+                            target,
+                            self.caret_downstream,
+                            cur_scroll_y,
+                        )
+                        .or_else(|| {
+                            layout.exact_ime_line_bounds_at_scroll(
+                                pre.from,
+                                self.caret_downstream,
+                                cur_scroll_y,
+                            )
+                        })
+                        .or(locked_anchor)
+                        .unwrap_or_else(fallback)
                 } else {
-                    self.prose.selection().head()
+                    locked_anchor
+                        .or_else(|| {
+                            layout.exact_ime_line_bounds_at_scroll(
+                                pre.from,
+                                self.caret_downstream,
+                                cur_scroll_y,
+                            )
+                        })
+                        .unwrap_or_else(fallback)
+                };
+                if ime_debug_enabled() {
+                    eprintln!(
+                        "[ime] bounds_for_range(preedit={:?}, req={:?}, fresh={}) -> {:?}",
+                        pre.from..pre.to,
+                        range,
+                        fresh,
+                        ime_rect_key(result)
+                    );
                 }
+                return Some(result);
+            }
+            if self.dragging || self.scroll_anim.is_some() {
+                self.ime_coords_dirty = true;
+                self.last_sent_ime_rect = None;
+                return None;
+            }
+            let target = if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
+                (start + range.start).clamp(start, end)
             } else {
                 self.prose.selection().head()
             };
-            return self
-                .prose_layout
-                .borrow()
-                .ime_bounds_for_pos(target, self.caret_downstream)
-                .or_else(|| Some(fallback()));
+            let exact =
+                layout.exact_ime_line_bounds_at_scroll(target, self.caret_downstream, cur_scroll_y);
+            let result = exact
+                .or_else(|| {
+                    self.last_ime_bounds
+                        .map(|(sy, b)| shift_ime_bounds_for_scroll(b, sy, cur_scroll_y))
+                })
+                .or_else(|| {
+                    layout
+                        .ime_bounds_for_pos(target, self.caret_downstream)
+                        .map(|b| {
+                            shift_ime_bounds_for_scroll(b, layout.layout_scroll_y, cur_scroll_y)
+                        })
+                })
+                .unwrap_or_else(fallback);
+            let viewport = self.scroll.bounds();
+            let view_h = f32::from(viewport.size.height);
+            let in_viewport = view_h <= 1.0
+                || (result.bottom() > viewport.top() && result.top() < viewport.bottom());
+            if self.reveal {
+                // `next_frame_callbacks` (`invalidate_character_coordinates`) runs before
+                // `window.draw()`. If layout is stale or `ProseTailHook::prepaint` is about to
+                // scroll the caret into the comfort margin, defer this update until the
+                // post-scroll frame so Wayland never sees a pre-scroll downward flash.
+                let will_scroll = self.jump_to_top
+                    || self.typewriter
+                    || exact.is_none()
+                    || layout.layout_prose_rev != self.prose.revision()
+                    || if view_h > 40.0 {
+                        let (margin_top, margin_bottom) = reveal_scroll_margins(view_h);
+                        let max_y = f32::from(self.scroll.max_offset().y).abs();
+                        let rel_top = f32::from(result.top() - viewport.top());
+                        let rel_bot = f32::from(result.bottom() - viewport.top());
+                        (rel_top < margin_top && cur_scroll_y > 0.5)
+                            || (rel_bot > view_h - margin_bottom && cur_scroll_y < max_y - 0.5)
+                    } else {
+                        false
+                    };
+                if will_scroll {
+                    self.ime_coords_dirty = true;
+                    self.last_sent_ime_rect = None;
+                    if ime_debug_enabled() {
+                        eprintln!(
+                            "[ime] bounds_for_range deferred (pending reveal, caret={target})"
+                        );
+                    }
+                    return None;
+                }
+            }
+            if !in_viewport {
+                self.ime_coords_dirty = true;
+                self.last_sent_ime_rect = None;
+                return None;
+            }
+            if ime_debug_enabled() {
+                eprintln!(
+                    "[ime] bounds_for_range(caret={}, req={:?}) -> {:?}",
+                    target,
+                    range,
+                    ime_rect_key(result)
+                );
+            }
+            return Some(result);
+        }
+        if self.editor.marked_range().is_none() && (self.dragging || self.scroll_anim.is_some()) {
+            self.ime_coords_dirty = true;
+            self.last_sent_ime_rect = None;
+            return None;
         }
         let range = self.editor.byte_range(range);
-        self.caret(range.start).or_else(|| Some(fallback()))
+        let exact = self
+            .caret(range.start)
+            .map(|b| shift_ime_bounds_for_scroll(b, self.source_layout_scroll_y, cur_scroll_y));
+        let result = exact.unwrap_or_else(fallback);
+        if self.editor.marked_range().is_none() {
+            let viewport = self.scroll.bounds();
+            let view_h = f32::from(viewport.size.height);
+            let in_viewport = view_h <= 1.0
+                || (result.bottom() > viewport.top() && result.top() < viewport.bottom());
+            if self.reveal {
+                let will_scroll = exact.is_none()
+                    || if view_h > 40.0 {
+                        let (margin_top, margin_bottom) = reveal_scroll_margins(view_h);
+                        let max_y = f32::from(self.scroll.max_offset().y).abs();
+                        let rel_top = f32::from(result.top() - viewport.top());
+                        let rel_bot = f32::from(result.bottom() - viewport.top());
+                        (rel_top < margin_top && cur_scroll_y > 0.5)
+                            || (rel_bot > view_h - margin_bottom && cur_scroll_y < max_y - 0.5)
+                    } else {
+                        false
+                    };
+                if will_scroll {
+                    self.ime_coords_dirty = true;
+                    self.last_sent_ime_rect = None;
+                    return None;
+                }
+            }
+            if !in_viewport {
+                self.ime_coords_dirty = true;
+                self.last_sent_ime_rect = None;
+                return None;
+            }
+        }
+        Some(result)
     }
     fn selection_bounds_for_range(
         &mut self,

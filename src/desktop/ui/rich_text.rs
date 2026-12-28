@@ -87,10 +87,13 @@ pub(crate) fn paint_wrapped_line_range_selection(
     window: &mut Window,
 ) {
     let metrics = SelectionPaintMetrics::for_line(font_size, line_height);
-    let mut y = start.y;
-    while y <= end.y {
-        let x = if y == start.y { start.x } else { px(0.) };
-        let right = if y == end.y {
+    let lh = f32::from(line_height).max(1.0);
+    let start_row = (f32::from(start.y) / lh).round().max(0.0) as usize;
+    let end_row = (f32::from(end.y) / lh).round().max(0.0) as usize;
+    for row in start_row..=end_row {
+        let y = line_height * (row as f32);
+        let x = if row == start_row { start.x } else { px(0.) };
+        let right = if row == end_row {
             end.x
         } else {
             shape.width().max(px(6.))
@@ -102,7 +105,6 @@ pub(crate) fn paint_wrapped_line_range_selection(
             ),
             selection_bg,
         ));
-        y += line_height;
     }
 }
 
@@ -121,10 +123,13 @@ pub(crate) fn paint_wrapped_line_range_highlight(
     window: &mut Window,
 ) {
     let metrics = SelectionPaintMetrics::for_line(font_size, line_height);
-    let mut y = start.y;
-    while y <= end.y {
-        let x = if y == start.y { start.x } else { px(0.) };
-        let right = if y == end.y {
+    let lh = f32::from(line_height).max(1.0);
+    let start_row = (f32::from(start.y) / lh).round().max(0.0) as usize;
+    let end_row = (f32::from(end.y) / lh).round().max(0.0) as usize;
+    for row in start_row..=end_row {
+        let y = line_height * (row as f32);
+        let x = if row == start_row { start.x } else { px(0.) };
+        let right = if row == end_row {
             end.x
         } else {
             shape.width().max(px(6.))
@@ -145,7 +150,6 @@ pub(crate) fn paint_wrapped_line_range_highlight(
             border_color,
             BorderStyle::Solid,
         ));
-        y += line_height;
     }
 }
 

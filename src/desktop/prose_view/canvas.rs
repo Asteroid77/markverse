@@ -191,6 +191,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             .child(BlockBoundsProbe {
                 index: unit_idx,
                 block_index,
+                outer_margin_y: f32::from(outer_mt + outer_mb),
                 layout: writer.prose_layout.clone(),
             })
             .child(
@@ -549,14 +550,25 @@ pub(in crate::desktop) fn render_prose_canvas(
         writer.column,
         f32::from(writer.scroll.bounds().size.width),
     );
-    let estimate_block_h = |node: &Node| -> f32 {
+    let table_container_w =
+        crate::desktop::ext::responsive_table::effective_table_container_width(writer);
+    let responsive_tables = writer.ext_responsive_table_cards;
+    fn estimate_node_h(
+        node: &Node,
+        col_px: f32,
+        prose_size: f32,
+        lh_ratio: f32,
+        responsive_tables: bool,
+        table_container_w: f32,
+        depth: usize,
+    ) -> f32 {
         let name = node.ty().name();
-        let col_px = effective_col.max(360.0);
-        let chars_per_line = (col_px / (prose_size * 0.92)).max(18.0);
-        let text_lines = |txt: &str| -> f32 {
+        let col_px = col_px.max(160.0);
+        let text_lines_at = |txt: &str, font_px: f32, width_px: f32| -> f32 {
             if txt.is_empty() {
                 return 1.0;
             }
+            let chars_per_line = (width_px / (font_px * 0.92)).max(8.0);
             txt.split('\n')
                 .map(|line| {
                     let w: f32 = line
@@ -568,6 +580,10 @@ pub(in crate::desktop) fn render_prose_canvas(
                 .sum::<f32>()
                 .max(1.0)
         };
+        if depth >= 6 {
+            return text_lines_at(&node.text_content(), prose_size, col_px) * prose_size * lh_ratio
+                + 12.0;
+        }
         match name {
             "heading" => {
                 let level = node
@@ -587,30 +603,140 @@ pub(in crate::desktop) fn render_prose_canvas(
                     3 => 1.22,
                     _ => 1.08,
                 };
-                mt + text_lines(&node.text_content()) * prose_size * scale * 1.32 + 6.0
+                let font_px = prose_size * scale;
+                mt + text_lines_at(&node.text_content(), font_px, col_px) * font_px * 1.32 + 10.0
             }
             "codeBlock" => {
                 let raw = node.attrs().get("raw").and_then(Value::as_str);
+                let lang = node.attrs().get("language").and_then(Value::as_str);
                 if raw == Some("html") {
                     84.0
+                } else if raw == Some("math") || matches!(lang, Some("mermaid" | "markmap")) {
+                    180.0
                 } else {
                     let lines = node.text_content().lines().count().max(1) as f32;
-                    lines * (prose_size * 0.88 * 1.55) + 46.0
+                    lines * (prose_size * 0.88 * 1.55) + 52.0
                 }
             }
             "bulletList" | "orderedList" | "taskList" => {
                 let mut sum = 6.0;
                 for i in 0..node.child_count() {
                     let item = node.child(i);
-                    sum += text_lines(&item.text_content()) * prose_size * lh_ratio + 6.0;
+                    let mut item_h = 0.0;
+                    for j in 0..item.child_count() {
+                        item_h += estimate_node_h(
+                            item.child(j),
+                            col_px - 32.0,
+                            prose_size,
+                            lh_ratio,
+                            responsive_tables,
+                            table_container_w,
+                            depth + 1,
+                        );
+                    }
+                    sum += item_h.max(prose_size * lh_ratio) + 4.0;
                 }
                 sum.max(32.0)
             }
-            "table" => (node.child_count().max(1) as f32) * 36.0 + 24.0,
+            "table" => {
+                let row_count = node.child_count();
+                let col_count = if row_count > 0 {
+                    node.child(0).child_count()
+                } else {
+                    0
+                };
+                let cell_font = prose_size * crate::typography::TABLE_CELL_SCALE;
+                let cell_lh = cell_font * crate::typography::TABLE_CELL_LINE_HEIGHT;
+                let stacked = responsive_tables
+                    && markverse_ext_knowledge::responsive_table::should_stack_table(
+                        table_container_w,
+                        col_count,
+                        row_count,
+                        false,
+                    );
+                if stacked {
+                    let data_rows = row_count.saturating_sub(1);
+                    let value_w = (table_container_w - 130.0).max(120.0);
+                    let mut sum = 36.0;
+                    for r in 1..row_count {
+                        let row = node.child(r);
+                        let mut card_h = 38.0;
+                        for c in 1..row.child_count() {
+                            let cell_txt = row.child(c).text_content();
+                            let lines = text_lines_at(&cell_txt, cell_font, value_w);
+                            card_h += (lines * cell_lh + 12.0).max(32.0);
+                        }
+                        sum += card_h + 10.0;
+                    }
+                    sum.max(36.0 + data_rows as f32 * 64.0)
+                } else {
+                    let mut sum = 24.0;
+                    for r in 0..row_count {
+                        let row = node.child(r);
+                        let cols = row.child_count().max(1) as f32;
+                        let cell_w = ((col_px - 22.0 * cols) / cols).max(64.0);
+                        let mut max_lines = 1.0_f32;
+                        for c in 0..row.child_count() {
+                            let cell_txt = row.child(c).text_content();
+                            max_lines = max_lines.max(text_lines_at(&cell_txt, cell_font, cell_w));
+                        }
+                        sum += (max_lines * cell_lh + 14.0).max(34.0);
+                    }
+                    sum
+                }
+            }
             "horizontalRule" => 29.0,
-            "blockquote" => text_lines(&node.text_content()) * prose_size * lh_ratio + 20.0,
-            _ => text_lines(&node.text_content()) * prose_size * lh_ratio + 13.0,
+            "blockquote" => {
+                let mut sum = 16.0;
+                for i in 0..node.child_count() {
+                    sum += estimate_node_h(
+                        node.child(i),
+                        col_px - 28.0,
+                        prose_size,
+                        lh_ratio,
+                        responsive_tables,
+                        table_container_w,
+                        depth + 1,
+                    );
+                }
+                sum.max(36.0)
+            }
+            "paragraph" => {
+                if node.child_count() == 1 && node.child(0).ty().name() == "image" {
+                    let is_chart = node
+                        .child(0)
+                        .attrs()
+                        .get("src")
+                        .and_then(Value::as_str)
+                        .and_then(markverse_ext_knowledge::chart_store::parse_chart_href)
+                        .is_some();
+                    if is_chart { 78.0 } else { 240.0 }
+                } else {
+                    let txt = node.text_content();
+                    let trimmed = txt.trim();
+                    if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 5 {
+                        88.0
+                    } else {
+                        text_lines_at(&txt, prose_size, col_px) * prose_size * lh_ratio + 14.0
+                    }
+                }
+            }
+            _ => {
+                text_lines_at(&node.text_content(), prose_size, col_px) * prose_size * lh_ratio
+                    + 14.0
+            }
         }
+    }
+    let estimate_block_h = |node: &Node| -> f32 {
+        estimate_node_h(
+            node,
+            effective_col.max(360.0),
+            prose_size,
+            lh_ratio,
+            responsive_tables,
+            table_container_w,
+            0,
+        )
     };
 
     let drag_units_for_block = |node: &Node| -> usize {
@@ -624,14 +750,17 @@ pub(in crate::desktop) fn render_prose_canvas(
     let (vis_start, vis_end, top_spacer_h, bottom_spacer_h) = {
         let mut layout = writer.prose_layout.borrow_mut();
         layout.total_blocks = total_blocks;
+        let metrics = super::layout::LayoutMetricsKey {
+            prose_size,
+            effective_col: effective_col.round(),
+            line_height_ratio: lh_ratio,
+            responsive_table_cards: responsive_tables,
+            table_container_w: table_container_w.round(),
+        };
+        layout.reconcile_measured_heights_for_doc(metrics, &doc);
         if total_blocks <= VIRTUALIZE_THRESHOLD {
-            if layout.measured_heights.len() != total_blocks {
-                layout.measured_heights.resize(total_blocks, 0.0);
-            }
             (0, total_blocks, 0.0_f32, 0.0_f32)
         } else {
-            let metrics = (prose_size, effective_col.round());
-            layout.reconcile_measured_heights(metrics, total_blocks, active_top);
             for (i, h) in layout
                 .measured_heights
                 .iter_mut()
@@ -645,8 +774,50 @@ pub(in crate::desktop) fn render_prose_canvas(
                 }
             }
             let view_h = f32::from(writer.scroll.bounds().size.height).max(900.0);
+            let total_visible_h: f32 = layout.measured_heights.iter().sum();
             let mut scroll_y = f32::from(-writer.scroll.offset().y).max(0.0);
+            // Guard against blank viewport after folding a large trailing section.
+            let max_scroll_y = (total_visible_h - view_h * 0.35).max(0.0);
+            if scroll_y > max_scroll_y + 1.0 {
+                scroll_y = max_scroll_y;
+                writer.scroll.set_offset(point(px(0.), px(-scroll_y)));
+            }
             let overscan = (view_h * 1.25).max(1200.0);
+            let compute_window = |heights: &[f32], s_y: f32| -> (usize, usize, f32, f32) {
+                let win_top = (s_y - overscan).max(0.0);
+                let win_bot = s_y + view_h + overscan;
+                let mut acc = 0.0_f32;
+                let mut start = total_blocks;
+                let mut end = 0usize;
+                let mut top_h = 0.0_f32;
+                let mut bot_h = 0.0_f32;
+                for (i, &h) in heights.iter().enumerate() {
+                    let next_acc = acc + h;
+                    if next_acc < win_top {
+                        top_h += h;
+                    } else if acc <= win_bot {
+                        if start == total_blocks {
+                            start = i;
+                        }
+                        end = i + 1;
+                    } else {
+                        bot_h += h;
+                    }
+                    acc = next_acc;
+                }
+                if start >= end {
+                    let last_vis = (0..total_blocks)
+                        .rev()
+                        .find(|&i| !is_hidden(i))
+                        .unwrap_or(total_blocks.saturating_sub(1));
+                    start = last_vis;
+                    end = (last_vis + 1).min(total_blocks);
+                    top_h = heights[..start].iter().sum();
+                    bot_h = heights[end..].iter().sum();
+                }
+                (start, end, top_h, bot_h)
+            };
+
             // If caret/search reveal targets a block outside the current virtualized window,
             // shift the scroll offset immediately on this frame so it renders with zero lag.
             if writer.reveal && active_top < total_blocks {
@@ -658,33 +829,20 @@ pub(in crate::desktop) fn render_prose_canvas(
                     writer.scroll.set_offset(point(px(0.), px(-scroll_y)));
                 }
             }
+            let (mut start, mut end, mut top_h, mut bot_h) =
+                compute_window(&layout.measured_heights, scroll_y);
+            // Guarantee that the active caret block is inside the rendered slice whenever
+            // `writer.reveal` is active (even if surrounding height estimates drifted).
+            if writer.reveal
+                && active_top < total_blocks
+                && (active_top < start || active_top >= end)
+            {
+                let target_y: f32 = layout.measured_heights[..active_top].iter().sum();
+                scroll_y = (target_y - view_h * 0.35).max(0.0);
+                writer.scroll.set_offset(point(px(0.), px(-scroll_y)));
+                (start, end, top_h, bot_h) = compute_window(&layout.measured_heights, scroll_y);
+            }
             layout.last_virtual_scroll_y = scroll_y;
-            let win_top = (scroll_y - overscan).max(0.0);
-            let win_bot = scroll_y + view_h + overscan;
-
-            let mut acc = 0.0_f32;
-            let mut start = total_blocks;
-            let mut end = 0usize;
-            let mut top_h = 0.0_f32;
-            let mut bot_h = 0.0_f32;
-            for (i, &h) in layout.measured_heights.iter().enumerate() {
-                let next_acc = acc + h;
-                if next_acc < win_top {
-                    top_h += h;
-                } else if acc <= win_bot {
-                    if start == total_blocks {
-                        start = i;
-                    }
-                    end = i + 1;
-                } else {
-                    bot_h += h;
-                }
-                acc = next_acc;
-            }
-            if start >= end {
-                start = total_blocks.saturating_sub(1);
-                end = total_blocks;
-            }
             (start, end, top_h, bot_h)
         }
     };
@@ -703,6 +861,7 @@ pub(in crate::desktop) fn render_prose_canvas(
         let node_pos = pos;
         let node_size = child.node_size();
         if is_hidden(child_index) || child_index < vis_start || child_index >= vis_end {
+            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             unit_idx += drag_units_for_block(&child);
             pos += node_size;
             continue;
@@ -726,6 +885,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             if child_index == eff_end {
                 column = column.child(render_inline_ai_panel(writer, session, p, cx));
             }
+            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             unit_idx += drag_units_for_block(&child);
             pos += node_size;
             continue;
@@ -1219,4 +1379,24 @@ pub(in crate::desktop) fn render_prose_canvas(
     });
 
     column.into_any_element()
+}
+
+/// Recursively advance `code_idx`, `task_idx`, and `table_idx` for a skipped
+/// (folded, off-viewport, or AI-replaced) block subtree so downstream blocks
+/// keep stable per-document indices for table widths, card toggles, and code caches.
+pub(super) fn advance_skipped_block_indices(
+    node: &Node,
+    code_idx: &mut usize,
+    task_idx: &mut usize,
+    table_idx: &mut usize,
+) {
+    match node.ty().name() {
+        "codeBlock" => *code_idx += 1,
+        "taskItem" => *task_idx += 1,
+        "table" => *table_idx += 1,
+        _ => {}
+    }
+    for i in 0..node.child_count() {
+        advance_skipped_block_indices(node.child(i), code_idx, task_idx, table_idx);
+    }
 }

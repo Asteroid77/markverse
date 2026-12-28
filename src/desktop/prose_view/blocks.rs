@@ -6,9 +6,9 @@ use super::hooks::{
 };
 use super::images::{parse_frontmatter_entries, render_image_card, render_inline_badge_image};
 use super::inline::{
-    collect_code_spans, collect_inline_spans_with_glossary, detect_callout,
-    is_standalone_math_paragraph, render_inline_math_live_preview, render_inline_math_paragraph,
-    render_math_editor_card, trim_leading_spans,
+    apply_inline_reveal_spans, collect_code_spans, collect_inline_spans_with_glossary,
+    detect_callout, is_standalone_math_paragraph, render_inline_math_live_preview,
+    render_inline_math_paragraph, render_math_editor_card, trim_leading_spans,
 };
 use super::layout::{TableDrag, TableDragAxis, TableResize, TableResizeAxis};
 use super::preview::compute_table_col_shares;
@@ -78,14 +78,31 @@ pub(in crate::desktop) fn render_block_node(
             };
             let (mut text, mut runs_spec) =
                 collect_inline_spans_with_glossary(node, Some(&writer.ext_glossary), false);
-            let mut content_start = node_pos + 1;
-            let content_end = content_start + node.content().size();
+            let raw_content_start = node_pos + 1;
+            let mut content_start = raw_content_start;
+            let content_end = raw_content_start + node.content().size();
+            let mut trimmed_prefix = 0usize;
             if bctx.hide_prefix_bytes > 0
                 && bctx.hide_prefix_bytes <= text.len()
                 && text.is_char_boundary(bctx.hide_prefix_bytes)
             {
                 trim_leading_spans(&mut text, &mut runs_spec, bctx.hide_prefix_bytes);
+                trimmed_prefix = bctx.hide_prefix_bytes;
                 content_start += bctx.hide_prefix_bytes;
+            }
+            if let Some(rev_range) = writer.prose.inline_reveal_range()
+                && rev_range.end > raw_content_start
+                && rev_range.start < content_end
+                && let Some(reveal) = writer.prose.inline_reveal_highlight()
+            {
+                apply_inline_reveal_spans(
+                    node,
+                    &text,
+                    &mut runs_spec,
+                    raw_content_start,
+                    trimmed_prefix,
+                    &reveal,
+                );
             }
             let placeholder = if text.is_empty() {
                 Some(SharedString::from(match level {
@@ -174,14 +191,31 @@ pub(in crate::desktop) fn render_block_node(
                 Some(&writer.ext_glossary),
                 writer.ext_auto_highlight_glossary,
             );
-            let mut content_start = node_pos + 1;
-            let content_end = content_start + node.content().size();
+            let raw_content_start = node_pos + 1;
+            let mut content_start = raw_content_start;
+            let content_end = raw_content_start + node.content().size();
+            let mut trimmed_prefix = 0usize;
             if bctx.hide_prefix_bytes > 0
                 && bctx.hide_prefix_bytes <= text.len()
                 && text.is_char_boundary(bctx.hide_prefix_bytes)
             {
                 trim_leading_spans(&mut text, &mut runs_spec, bctx.hide_prefix_bytes);
+                trimmed_prefix = bctx.hide_prefix_bytes;
                 content_start += bctx.hide_prefix_bytes;
+            }
+            if let Some(rev_range) = writer.prose.inline_reveal_range()
+                && rev_range.end > raw_content_start
+                && rev_range.start < content_end
+                && let Some(reveal) = writer.prose.inline_reveal_highlight()
+            {
+                apply_inline_reveal_spans(
+                    node,
+                    &text,
+                    &mut runs_spec,
+                    raw_content_start,
+                    trimmed_prefix,
+                    &reveal,
+                );
             }
             let placeholder = if bctx.show_empty_placeholder && text.is_empty() {
                 Some(SharedString::from(crate::i18n::current().ph_prose_empty))
@@ -595,6 +629,7 @@ pub(in crate::desktop) fn render_block_node(
                 );
             }
             if raw_kind == Some("frontmatter") && !editing_raw {
+                let selected = writer.prose.is_block_selected(node_pos);
                 let entries = parse_frontmatter_entries(&text);
                 let mut card = div()
                     .id(("raw-block-preview", node_pos))
@@ -603,11 +638,19 @@ pub(in crate::desktop) fn render_block_node(
                     .px(px(14.))
                     .py(px(10.))
                     .rounded(px(9.))
-                    .bg(rgb(p.rail))
+                    .bg(if selected {
+                        p.selection_bg()
+                    } else {
+                        rgb(p.rail).into()
+                    })
                     .border_1()
-                    .border_color(Hsla {
-                        a: 0.55,
-                        ..rgb(p.edge).into()
+                    .border_color(if selected {
+                        rgb(p.accent).into()
+                    } else {
+                        Hsla {
+                            a: 0.55,
+                            ..rgb(p.edge).into()
+                        }
                     })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
@@ -729,6 +772,7 @@ pub(in crate::desktop) fn render_block_node(
                 );
             }
             if raw_kind == Some("footnote") && !editing_raw {
+                let selected = writer.prose.is_block_selected(node_pos);
                 let trimmed = text.trim();
                 let (label, body) = trimmed
                     .split_once("]:")
@@ -746,12 +790,16 @@ pub(in crate::desktop) fn render_block_node(
                     .px(px(12.))
                     .py(px(8.))
                     .rounded(px(7.))
-                    .bg(Hsla {
-                        a: 0.42,
-                        ..rgb(p.rail).into()
+                    .bg(if selected {
+                        p.selection_bg()
+                    } else {
+                        Hsla {
+                            a: 0.42,
+                            ..rgb(p.rail).into()
+                        }
                     })
                     .border_l_2()
-                    .border_color(rgb(p.edge))
+                    .border_color(rgb(if selected { p.accent } else { p.edge }))
                     .when(!writer.read_only, |d| {
                         d.cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())

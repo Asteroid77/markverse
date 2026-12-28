@@ -301,6 +301,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
                                     s.ext_request_delete_drawer(
                                         del_id.clone(),
                                         del_title.clone(),
+                                        true,
                                         w,
                                         c,
                                     );
@@ -377,7 +378,7 @@ pub(in crate::desktop) fn render_drawer_delete_dialog(
     p: Palette,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
-    let (_, title) = wb.ext_host.drawer_delete_confirm.clone()?;
+    let (_, title, _) = wb.ext_host.drawer_delete_confirm.clone()?;
     let weak = cx.weak_entity();
     let dialog = UiDialog::new(
         "删除抽屉",

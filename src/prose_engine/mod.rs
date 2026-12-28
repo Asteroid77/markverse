@@ -11,6 +11,7 @@ mod baseline;
 mod blocks;
 mod clipboard;
 mod drag;
+mod inline_reveal;
 mod input;
 mod preedit;
 mod queries;
@@ -19,6 +20,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+pub use inline_reveal::{InlineRevealHighlight, RevealedStyleHint};
 pub use preedit::Preedit;
 
 use baseline::{
@@ -73,6 +75,8 @@ pub struct ProseEngine {
     cached_markdown: Option<(u64, String)>,
     preedit: Option<Preedit>,
     preedit_saved: Option<PreeditSaved>,
+    inline_reveal_enabled: bool,
+    inline_reveal: Option<inline_reveal::InlineRevealState>,
     last_op_was_delete: bool,
     auto_pairs: bool,
     /// Optional app-registered custom URI schemes that link a non-empty selection on paste
@@ -122,6 +126,8 @@ impl ProseEngine {
             cached_markdown: None,
             preedit: None,
             preedit_saved: None,
+            inline_reveal_enabled: false,
+            inline_reveal: None,
             last_op_was_delete: false,
             auto_pairs: false,
             paste_link_schemes: Vec::new(),
@@ -138,6 +144,7 @@ impl ProseEngine {
     fn load(&mut self, source: &str) {
         self.preedit = None;
         self.preedit_saved = None;
+        self.inline_reveal = None;
         let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
         let schema = self.state.schema().clone();
         let parsed = if normalized.trim().is_empty() {
@@ -266,9 +273,13 @@ impl ProseEngine {
         if self.load_error.is_some() {
             return self.baseline.source.clone();
         }
-        let doc = match &self.preedit_saved {
-            Some(saved) => &saved.doc_before,
-            None => self.state.doc(),
+        let canonical_reveal = self.canonical_doc_for_markdown();
+        let doc = if let Some(ref revealed_doc) = canonical_reveal {
+            revealed_doc
+        } else if let Some(saved) = &self.preedit_saved {
+            &saved.doc_before
+        } else {
+            self.state.doc()
         };
         if Self::is_doc_empty(doc) {
             return String::new();
@@ -414,6 +425,7 @@ impl ProseEngine {
 
     pub fn replace_markdown(&mut self, source: &str) -> bool {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
         let schema = self.state.schema().clone();
         let (new_doc, spans) = if normalized.trim().is_empty() {
@@ -510,6 +522,7 @@ impl ProseEngine {
     /// Execute a ProseMirror command closure against the current state.
     pub fn exec(&mut self, cmd: &BoxCommand) -> bool {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let mut produced: Vec<Transaction> = Vec::new();
         let handled = cmd(&self.state, Some(&mut |tr| produced.push(tr)));
         if !produced.is_empty() {
@@ -556,6 +569,10 @@ impl ProseEngine {
 
     pub fn undo(&mut self) -> bool {
         self.cancel_preedit();
+        if let Some(res) = self.try_reveal_history(false) {
+            return res;
+        }
+        self.commit_inline_reveal();
         let mut produced: Option<Transaction> = None;
         let handled = undo(&self.state, Some(&mut |tr| produced = Some(tr)));
         if let Some(tr) = produced {
@@ -567,6 +584,10 @@ impl ProseEngine {
 
     pub fn redo(&mut self) -> bool {
         self.cancel_preedit();
+        if let Some(res) = self.try_reveal_history(true) {
+            return res;
+        }
+        self.commit_inline_reveal();
         let mut produced: Option<Transaction> = None;
         let handled = redo(&self.state, Some(&mut |tr| produced = Some(tr)));
         if let Some(tr) = produced {

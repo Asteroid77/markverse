@@ -14,6 +14,7 @@ mod tests;
 
 pub use actions::*;
 pub use blocks_catalog::*;
+pub(in crate::desktop) use ime::{reveal_scroll_margins, shift_ime_bounds_for_scroll};
 
 use crate::desktop::theme::Palette;
 use crate::editing::Editor;
@@ -301,6 +302,8 @@ pub struct Writer {
     pub(in crate::desktop) search_active_match: Option<usize>,
     prose_sync_task: Option<Task<()>>,
     pub(in crate::desktop) reveal: bool,
+    pub(in crate::desktop) virtual_reveal_retried: bool,
+    pub(in crate::desktop) last_virtual_notify_y: Option<f32>,
     pub(in crate::desktop) jump_to_top: bool,
     pub(in crate::desktop) scroll_anim: Option<ScrollAnim>,
     pub(in crate::desktop) heading_flash: Option<(usize, std::time::Instant)>,
@@ -314,6 +317,13 @@ pub struct Writer {
     last_focused: bool,
     pub(in crate::desktop) caret_placed: bool,
     pub(in crate::desktop) caret_downstream: bool,
+    pub(in crate::desktop) ime_coords_dirty: bool,
+    /// `(captured_scroll_y, bounds)` of the last valid in-viewport IME rectangle.
+    pub(in crate::desktop) last_ime_bounds: Option<(f32, Bounds<Pixels>)>,
+    /// `(preedit_from, captured_scroll_y, bounds)` locked for active IME composition.
+    pub(in crate::desktop) preedit_anchor_bounds: Option<(usize, f32, Bounds<Pixels>)>,
+    pub(in crate::desktop) last_sent_ime_rect: Option<(i32, i32, i32, i32)>,
+    pub(in crate::desktop) source_layout_scroll_y: f32,
     last_typing: Option<(std::time::Instant, u64, usize)>,
     pub(in crate::desktop) copied_code: Option<(usize, std::time::Instant)>,
     /// Per-block opt-out set for code blocks toggled to horizontal scroll (default = soft-wrap).
@@ -359,6 +369,7 @@ impl Writer {
         let start_empty = initial.is_empty();
         let mut prose = crate::prose_engine::ProseEngine::from_markdown(&initial);
         prose.set_auto_pairs(true);
+        prose.set_inline_reveal(true);
         let synced_prose_revision = prose.committed_revision();
         let blink = cx.spawn(async move |this, cx| {
             loop {
@@ -458,6 +469,8 @@ impl Writer {
             search_active_match: None,
             prose_sync_task: None,
             reveal: false,
+            virtual_reveal_retried: false,
+            last_virtual_notify_y: None,
             jump_to_top: false,
             scroll_anim: None,
             heading_flash: None,
@@ -471,6 +484,11 @@ impl Writer {
             last_focused: false,
             caret_placed: start_empty,
             caret_downstream: true,
+            ime_coords_dirty: false,
+            last_ime_bounds: None,
+            preedit_anchor_bounds: None,
+            last_sent_ime_rect: None,
+            source_layout_scroll_y: 0.0,
             last_typing: None,
             copied_code: None,
             unwrapped_code_blocks: std::collections::HashSet::new(),
@@ -636,6 +654,8 @@ impl Writer {
         self.prose.replace_markdown(self.editor.document.source());
         self.synced_prose_revision = self.prose.committed_revision();
         self.synced_doc_revision = self.editor.document.revision();
+        self.ext_table_force_grid.clear();
+        self.ext_table_edit_header.clear();
         if self.prose.load_error().is_some() {
             self.editor.set_source_mode(true);
         }
@@ -758,6 +778,21 @@ impl Writer {
             self.prose_overlay_dirty = true;
         }
         self.changed(window, cx);
+    }
+    /// Settle a Prose-mode navigation/selection change that may have collapsed an edited
+    /// `inline_reveal`, syncing `editor.document` when `committed_revision` changed.
+    pub(in crate::desktop) fn finish_prose_navigation(
+        &mut self,
+        prev_rev: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prose.committed_revision() != prev_rev {
+            self.after_prose_edit(window, cx);
+        } else {
+            self.prose_overlay_dirty = true;
+            self.changed(window, cx);
+        }
     }
     pub(in crate::desktop) fn prose_cmd(
         &mut self,
@@ -1025,6 +1060,7 @@ impl Writer {
                     self.scroll
                         .set_offset(point(px(0.), px(-(est_y - 36.0).max(0.0))));
                 }
+                self.scroll_anim = None;
                 self.jump_to_top = true;
                 self.reveal = true;
                 cx.notify();
@@ -1104,12 +1140,21 @@ impl Writer {
             self.ai_settle_flash =
                 Some((target_block, target_block, cx.background_executor().now()));
 
+            let target_unit: usize = (0..target_block)
+                .map(|i| {
+                    let ch = doc.child(i);
+                    match ch.ty().name() {
+                        "bulletList" | "orderedList" | "taskList" => ch.child_count(),
+                        _ => 1,
+                    }
+                })
+                .sum();
             let block_bounds = {
                 let layout = self.prose_layout.borrow();
                 layout
                     .top_blocks
                     .iter()
-                    .find(|(b_idx, _)| *b_idx == target_block)
+                    .find(|(u_idx, _)| *u_idx == target_unit)
                     .map(|(_, b)| *b)
                     .or_else(|| {
                         self.prose
@@ -1173,6 +1218,7 @@ impl Writer {
         self.scroll_follow_toc = false;
         self.last_scroll_toc_heading = None;
         self.reveal = self.caret_placed;
+        self.scroll_anim = None;
         self.preferred_x = None;
         if self.editor.marked_range().is_some() || self.prose.preedit().is_some() {
             self.slash = None;
@@ -1194,6 +1240,7 @@ impl Writer {
         let was_source = self.editor.source_mode();
         if !was_source && source {
             self.prose.cancel_preedit();
+            self.prose.commit_inline_reveal();
             self.sync_prose_to_editor();
             self.editor.reproject();
         }
@@ -1203,6 +1250,7 @@ impl Writer {
         let source = source || self.prose.load_error().is_some();
         self.editor.set_source_mode(source);
         self.read_only = read_only;
+        self.prose.set_inline_reveal(!source && !read_only);
         self.slash = None;
         self.block_drag = None;
         self.table_drag = None;

@@ -1,8 +1,9 @@
 //! Glossary domain model, multi-tier resolution, Markdown definition codecs,
 //! and bounded auto-matching for term capsules.
 
+use crate::fs_guard;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
@@ -138,6 +139,7 @@ fn canonical_key(term: &str) -> String {
 /// 2. Markdown Extra abbreviation syntax: `*[Term]: Short explanation`
 /// 3. Bullet list syntax: `- **Term**: Short explanation` or `- **Term**：Short explanation`
 pub fn parse_glossary_markdown(source: &str, scope: TermScope) -> Vec<TermEntry> {
+    let source = fs_guard::strip_utf8_bom_str(source);
     let mut out = Vec::new();
     let mut in_fence = false;
     let mut fence_char = b'`';
@@ -251,7 +253,7 @@ fn is_fence_close(bytes: &[u8], fence_char: u8, min_len: usize) -> bool {
     count >= min_len && bytes[count..].iter().all(|b| b.is_ascii_whitespace())
 }
 
-fn parse_abbr_line(line: &str) -> Option<(String, String)> {
+pub fn parse_abbr_line(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("*[")?;
     let end = rest.find("]:")?;
     let term = rest[..end].trim();
@@ -286,6 +288,9 @@ pub fn workspace_glossary_path(workspace_root: &Path) -> PathBuf {
 
 /// Load a glossary Markdown file safely with symlink and size guards.
 pub fn load_glossary_file(path: &Path, scope: TermScope) -> Vec<TermEntry> {
+    if fs_guard::reject_managed_symlinks(path).is_err() {
+        return Vec::new();
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Vec::new();
     };
@@ -298,9 +303,14 @@ pub fn load_glossary_file(path: &Path, scope: TermScope) -> Vec<TermEntry> {
     parse_glossary_markdown(&text, scope)
 }
 
+fn is_valid_glossary_term(term: &str) -> bool {
+    !term.is_empty() && !term.chars().any(char::is_control) && !term.contains("]:")
+}
+
 /// Upsert a glossary entry in a Markdown source string while preserving
 /// existing content, fenced code blocks, `:::term{...}` blocks, and line-ending style.
 pub fn upsert_term_in_markdown(source: &str, term: &str, definition: &str) -> String {
+    let source = fs_guard::strip_utf8_bom_str(source);
     let clean_term = term.trim();
     let clean_def = definition
         .lines()
@@ -308,7 +318,7 @@ pub fn upsert_term_in_markdown(source: &str, term: &str, definition: &str) -> St
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if clean_term.is_empty() || clean_def.is_empty() {
+    if !is_valid_glossary_term(clean_term) || clean_def.is_empty() {
         return source.to_owned();
     }
     let eol = if source.contains("\r\n") {
@@ -407,6 +417,7 @@ pub fn upsert_term_in_markdown(source: &str, term: &str, definition: &str) -> St
 /// Remove a term definition (`:::term{...}`, `*[Term]: ...`, or `- **Term**: ...`)
 /// from Markdown source while strictly skipping fenced code blocks.
 pub fn remove_term_from_markdown(source: &str, term: &str) -> String {
+    let source = fs_guard::strip_utf8_bom_str(source);
     let target_key = canonical_key(term);
     if target_key.is_empty() {
         return source.to_owned();
@@ -494,8 +505,10 @@ pub fn remove_term_from_markdown(source: &str, term: &str) -> String {
 }
 
 fn atomic_write_glossary(path: &Path, content: &str) -> Result<(), String> {
+    fs_guard::reject_managed_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create glossary dir failed: {e}"))?;
+        fs_guard::reject_managed_symlinks(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -505,11 +518,12 @@ fn atomic_write_glossary(path: &Path, content: &str) -> Result<(), String> {
     let pid = std::process::id();
     let seq = GLOSSARY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}.{}",
+        ".{}.tmp.{}.{}.{}",
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "glossary.md".to_owned()),
         pid,
+        fs_guard::now_ms(),
         seq
     );
     let tmp = path.with_file_name(tmp_name);
@@ -535,6 +549,14 @@ fn atomic_write_glossary(path: &Path, content: &str) -> Result<(), String> {
 
 /// Persist an upserted custom term into a standalone glossary file (`.markverse/glossary.md` or global).
 pub fn save_term_to_file(path: &Path, term: &str, definition: &str) -> Result<(), String> {
+    let clean_term = term.trim();
+    if !is_valid_glossary_term(clean_term) {
+        return Err("术语名称不能为空，且不能包含换行、控制字符或 `]:`".to_owned());
+    }
+    if definition.trim().is_empty() {
+        return Err("术语解释不能为空".to_owned());
+    }
+    fs_guard::reject_managed_symlinks(path)?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err("refusing to write through symlinked glossary file".to_owned());
@@ -548,12 +570,13 @@ pub fn save_term_to_file(path: &Path, term: &str, definition: &str) -> Result<()
         Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("read existing glossary failed: {err}")),
     };
-    let updated = upsert_term_in_markdown(&existing, term, definition);
+    let updated = upsert_term_in_markdown(&existing, clean_term, definition);
     atomic_write_glossary(path, &updated)
 }
 
 /// Remove a custom term from a standalone glossary file.
 pub fn delete_term_from_file(path: &Path, term: &str) -> Result<(), String> {
+    fs_guard::reject_managed_symlinks(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -595,6 +618,10 @@ pub struct GlossaryIndex {
     by_id: HashMap<String, usize>,
     /// First-char index (`term.chars().next()`) -> indices in `ordered` (preserving longest-first order).
     first_char_buckets: HashMap<char, Vec<usize>>,
+    /// 128-bit bitmask of ASCII leading characters present in `first_char_buckets` (O(1) fast reject).
+    ascii_first_mask: u128,
+    /// Whether any entry in `first_char_buckets` starts with a non-ASCII character.
+    has_non_ascii_first: bool,
     /// Maximum UTF-8 byte length of any term in `ordered`.
     max_term_len: usize,
 }
@@ -639,6 +666,8 @@ impl GlossaryIndex {
         let mut entries = HashMap::with_capacity(ordered.len());
         let mut by_id: HashMap<String, usize> = HashMap::new();
         let mut first_char_buckets: HashMap<char, Vec<usize>> = HashMap::new();
+        let mut ascii_first_mask: u128 = 0;
+        let mut has_non_ascii_first = false;
         let mut max_term_len = 0usize;
 
         for (idx, entry) in ordered.iter().enumerate() {
@@ -660,6 +689,11 @@ impl GlossaryIndex {
                 }
             }
             if let Some(first_ch) = entry.term.chars().next() {
+                if first_ch.is_ascii() {
+                    ascii_first_mask |= 1u128 << (first_ch as u32);
+                } else {
+                    has_non_ascii_first = true;
+                }
                 first_char_buckets.entry(first_ch).or_default().push(idx);
             }
             max_term_len = max_term_len.max(entry.term.len());
@@ -670,6 +704,8 @@ impl GlossaryIndex {
             entries,
             by_id,
             first_char_buckets,
+            ascii_first_mask,
+            has_non_ascii_first,
             max_term_len,
         }
     }
@@ -832,11 +868,12 @@ fn has_valid_boundaries(text: &str, start: usize, end: usize) -> bool {
     true
 }
 
-/// Zero-clone hot-path matcher returning `(byte_range, entry_idx)` sorted by `byte_range.start`.
+/// Zero-clone, zero-temp-alloc linear left-to-right greedy longest-at-position matcher
+/// returning `(byte_range, entry_idx)` strictly sorted by `byte_range.start`.
 ///
-/// Uses `first_char_buckets` to skip all glossary entries whose leading character does not appear
-/// in `text`, while preserving exact longest-first matching priority and stepping by a single
-/// UTF-8 char on boundary/overlap rejection so later overlapping occurrences are never skipped.
+/// Uses an O(1) ASCII leading-character bitmask + pre-sorted `first_char_buckets` so
+/// non-matching spans incur zero heap allocations and render/hover matching stay 100%
+/// consistent without 64-match global starvation of earlier terms.
 pub fn find_auto_term_ranges(
     text: &str,
     occupied: &[Range<usize>],
@@ -850,56 +887,61 @@ pub fn find_auto_term_ranges(
         return Vec::new();
     }
 
-    // Gather candidate entry indices whose leading char actually occurs in `text`.
-    let mut seen_chars: HashSet<char> = HashSet::new();
-    let mut candidates: Vec<usize> = Vec::new();
-    for ch in text.chars() {
-        if seen_chars.insert(ch)
-            && let Some(bucket) = index.first_char_buckets.get(&ch)
-        {
-            candidates.extend_from_slice(bucket);
-        }
-    }
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    // Indices in `ordered` are already sorted longest-term-first.
-    candidates.sort_unstable();
-
-    let mut used: Vec<Range<usize>> = occupied.to_vec();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut matches: Vec<(Range<usize>, usize)> = Vec::new();
+    let mut i = 0usize;
 
-    for entry_idx in candidates {
-        if matches.len() >= MAX_AUTO_MATCHES_PER_BLOCK {
-            break;
-        }
-        let needle = index.ordered[entry_idx].term.as_str();
-        if needle.is_empty() || needle.len() > text.len() {
+    while i < len && matches.len() < MAX_AUTO_MATCHES_PER_BLOCK {
+        if !occupied.is_empty()
+            && let Some(occ) = occupied.iter().find(|r| r.start <= i && i < r.end)
+        {
+            i = occ.end.max(i + 1);
             continue;
         }
-        let mut search_from = 0usize;
-        while search_from + needle.len() <= text.len() && matches.len() < MAX_AUTO_MATCHES_PER_BLOCK
-        {
-            let Some(rel) = text[search_from..].find(needle) else {
-                break;
-            };
-            let start = search_from + rel;
-            let end = start + needle.len();
-
-            if !has_valid_boundaries(text, start, end)
-                || used.iter().any(|r| r.start < end && start < r.end)
-            {
-                let step = text[start..].chars().next().map_or(1, char::len_utf8);
-                search_from = start + step;
+        let b = bytes[i];
+        let (ch, ch_len) = if b < 128 {
+            if (index.ascii_first_mask & (1u128 << b)) == 0 {
+                i += 1;
                 continue;
             }
-            used.push(start..end);
-            matches.push((start..end, entry_idx));
-            search_from = end;
+            (b as char, 1)
+        } else {
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
+            let clen = c.len_utf8();
+            if !index.has_non_ascii_first {
+                i += clen;
+                continue;
+            }
+            (c, clen)
+        };
+
+        if let Some(bucket) = index.first_char_buckets.get(&ch) {
+            let rest = &text[i..];
+            let mut matched_end = None;
+            for &entry_idx in bucket {
+                let needle = index.ordered[entry_idx].term.as_str();
+                let end = i + needle.len();
+                if end <= len
+                    && rest.starts_with(needle)
+                    && has_valid_boundaries(text, i, end)
+                    && (occupied.is_empty() || !occupied.iter().any(|r| r.start < end && i < r.end))
+                {
+                    matches.push((i..end, entry_idx));
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+            if let Some(end) = matched_end {
+                i = end;
+                continue;
+            }
         }
+        i += ch_len;
     }
 
-    matches.sort_by_key(|(r, _)| r.start);
     matches
 }
 
@@ -1135,5 +1177,74 @@ mod tests {
         let hits = find_auto_term_ranges("AAB AB", &[], &idx);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 4..6);
+    }
+
+    #[test]
+    fn auto_match_left_to_right_longest_prevents_early_term_starvation() {
+        let idx = GlossaryIndex::build(
+            vec![
+                TermEntry {
+                    id: None,
+                    term: "PE".into(),
+                    definition: "市盈率".into(),
+                    scope: TermScope::Document,
+                },
+                TermEntry {
+                    id: None,
+                    term: "PE-TTM".into(),
+                    definition: "滚动市盈率".into(),
+                    scope: TermScope::Document,
+                },
+                TermEntry {
+                    id: None,
+                    term: "LONG_GLOSSARY_TERM".into(),
+                    definition: "长术语".into(),
+                    scope: TermScope::Document,
+                },
+            ],
+            vec![],
+            vec![],
+        );
+        // Earlier short term `PE` and longer prefix `PE-TTM` at the start must NEVER be starved
+        // by > MAX_AUTO_MATCHES_PER_BLOCK occurrences of a longer term later in the same block.
+        let mut line = String::from("PE 和 PE-TTM 以及 ");
+        for _ in 0..(MAX_AUTO_MATCHES_PER_BLOCK + 10) {
+            line.push_str("LONG_GLOSSARY_TERM ");
+        }
+        let hits = find_auto_term_ranges(&line, &[], &idx);
+        assert_eq!(hits.len(), MAX_AUTO_MATCHES_PER_BLOCK);
+        assert_eq!(&line[hits[0].0.clone()], "PE");
+        assert_eq!(&line[hits[1].0.clone()], "PE-TTM");
+        assert_eq!(&line[hits[2].0.clone()], "LONG_GLOSSARY_TERM");
+    }
+
+    #[test]
+    fn bom_glossary_parses_cleanly_and_invalid_terms_are_rejected() {
+        let bom_src = "\u{FEFF}*[PE]: 市盈率\n";
+        let parsed = parse_glossary_markdown(bom_src, TermScope::Document);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].term, "PE");
+        assert_eq!(parsed[0].definition, "市盈率");
+
+        let updated = upsert_term_in_markdown(bom_src, "PE", "更新后的市盈率");
+        assert_eq!(updated, "*[PE]: 更新后的市盈率\n");
+
+        let removed = remove_term_from_markdown(bom_src, "PE");
+        assert!(removed.is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "mv-ext-glossary-guard-{}-{}",
+            std::process::id(),
+            fs_guard::now_ms()
+        ));
+        let path = dir.join(".markverse").join("glossary.md");
+        assert!(save_term_to_file(&path, "bad\nterm", "desc").is_err());
+        assert!(save_term_to_file(&path, "bad]:term", "desc").is_err());
+        assert!(save_term_to_file(&path, "ok", "   ").is_err());
+        save_term_to_file(&path, "ROE", "净资产收益率").unwrap();
+        let loaded = load_glossary_file(&path, TermScope::Workspace);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].term, "ROE");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

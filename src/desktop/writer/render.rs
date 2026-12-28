@@ -125,7 +125,12 @@ impl Render for Writer {
         {
             window.request_animation_frame();
         }
-        self.last_focused = self.focus.is_focused(window);
+        let now_focused = self.focus.is_focused(window);
+        if now_focused && !self.last_focused {
+            self.ime_coords_dirty = true;
+            self.last_sent_ime_rect = None;
+        }
+        self.last_focused = now_focused;
         let p = self.palette;
         let mut root = div()
             .id("writer")
@@ -176,15 +181,15 @@ impl Render for Writer {
                         // 2nd Ctrl+A escalates to full-document selection (keep viewport steady).
                         s.selected_image = None;
                         s.block_select_all_armed = false;
+                        let prev_rev = s.prose.committed_revision();
                         s.prose.select_all();
-                        s.prose_overlay_dirty = true;
-                        s.changed(w, c);
+                        s.finish_prose_navigation(prev_rev, w, c);
                         s.reveal = false;
                         return;
                     }
+                    let prev_rev = s.prose.committed_revision();
                     s.prose.select_all_progressive();
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(prev_rev, w, c);
                     s.reveal = false;
                     return;
                 }
@@ -266,9 +271,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &WordLeft, w, c| {
                 s.caret_placed = true;
                 if s.is_prose_mode() {
+                    let prev_rev = s.prose.committed_revision();
                     s.prose.word_move(false, false);
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(prev_rev, w, c);
                     return;
                 }
                 s.editor.word_move(false, false);
@@ -281,9 +286,9 @@ impl Render for Writer {
                 }
                 s.caret_placed = true;
                 if s.is_prose_mode() {
+                    let prev_rev = s.prose.committed_revision();
                     s.prose.word_move(true, false);
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(prev_rev, w, c);
                     return;
                 }
                 s.editor.word_move(true, false);
@@ -292,9 +297,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &SelectWordLeft, w, c| {
                 s.caret_placed = true;
                 if s.is_prose_mode() {
+                    let prev_rev = s.prose.committed_revision();
                     s.prose.word_move(false, true);
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(prev_rev, w, c);
                     return;
                 }
                 s.editor.word_move(false, true);
@@ -303,9 +308,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &SelectWordRight, w, c| {
                 s.caret_placed = true;
                 if s.is_prose_mode() {
+                    let prev_rev = s.prose.committed_revision();
                     s.prose.word_move(true, true);
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(prev_rev, w, c);
                     return;
                 }
                 s.editor.word_move(true, true);
@@ -435,6 +440,11 @@ impl Render for Writer {
                     s.dismiss_ghost_ink(c);
                     return;
                 }
+                if s.is_prose_mode() && s.prose.preedit().is_some() {
+                    s.prose.cancel_preedit();
+                    s.changed(w, c);
+                    return;
+                }
                 let had_table_picker = std::mem::take(&mut s.table_picker);
                 let had_transient = had_table_picker
                     | s.slash.take().is_some()
@@ -450,9 +460,14 @@ impl Render for Writer {
                 } else {
                     false
                 };
+                let exited_reveal = s.is_prose_mode() && s.prose.commit_inline_reveal();
                 s.prose.cancel_preedit();
-                if had_transient || exited_raw {
-                    s.changed(w, c);
+                if had_transient || exited_raw || exited_reveal {
+                    if exited_reveal {
+                        s.after_prose_edit(w, c);
+                    } else {
+                        s.changed(w, c);
+                    }
                 } else {
                     c.propagate();
                 }
@@ -486,7 +501,7 @@ impl Render for Writer {
                     s.duplicate_active_block(false, w, c)
                 }),
             )
-            .on_action(cx.listener(|s, _: &CopyPlainText, _, c| s.copy_plain_text(c)))
+            .on_action(cx.listener(|s, _: &CopyPlainText, w, c| s.copy_plain_text(w, c)))
             .on_action(
                 cx.listener(|s, _: &PastePlainText, w, c| s.paste_from_clipboard(true, w, c)),
             )

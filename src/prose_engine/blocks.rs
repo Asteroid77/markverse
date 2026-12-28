@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 
 impl ProseEngine {
     /// Toggle a `taskItem`'s checked attribute at ProseMirror node position `node_pos`.
-    pub fn toggle_task_at(&mut self, node_pos: usize) -> bool {
+    pub fn toggle_task_at(&mut self, mut node_pos: usize) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;
         };
@@ -29,6 +32,7 @@ impl ProseEngine {
 
     /// Toggle the `taskItem` ancestor enclosing the current selection (for `Ctrl+Enter`).
     pub fn toggle_current_task(&mut self) -> bool {
+        self.commit_inline_reveal();
         let head = self.state.selection().head();
         let Ok(rpos) = self.state.doc().resolve(head) else {
             return false;
@@ -41,7 +45,10 @@ impl ProseEngine {
         false
     }
     /// Update an `image` node's alignment (`None` / `"left"` | `"center"` | `"right"`) in one undo step.
-    pub fn set_image_align(&mut self, img_pos: usize, align: Option<&str>) -> bool {
+    pub fn set_image_align(&mut self, mut img_pos: usize, align: Option<&str>) -> bool {
+        let mut pos_arr = [img_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        img_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(img_pos) else {
             return false;
         };
@@ -60,7 +67,10 @@ impl ProseEngine {
     }
 
     /// Update an `image` node's display width in DIP (`None` = natural/auto fit) in one undo step.
-    pub fn set_image_width(&mut self, img_pos: usize, width: Option<u32>) -> bool {
+    pub fn set_image_width(&mut self, mut img_pos: usize, width: Option<u32>) -> bool {
+        let mut pos_arr = [img_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        img_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(img_pos) else {
             return false;
         };
@@ -75,7 +85,10 @@ impl ProseEngine {
     }
 
     /// Update a `codeBlock`'s language attribute at ProseMirror node position `node_pos`.
-    pub fn set_code_language(&mut self, node_pos: usize, language: &str) -> bool {
+    pub fn set_code_language(&mut self, mut node_pos: usize, language: &str) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;
         };
@@ -94,6 +107,7 @@ impl ProseEngine {
     /// Insert an empty paragraph (or sibling list/task item when inside a list)
     /// directly above the current caret block in a single undoable transaction.
     pub fn insert_paragraph_before_active(&mut self) -> bool {
+        self.commit_inline_reveal();
         let head = self.state.selection().head();
         let Ok(resolved) = self.state.doc().resolve(head) else {
             return false;
@@ -132,6 +146,7 @@ impl ProseEngine {
     /// Insert an empty paragraph (or sibling list/task item when inside a list)
     /// directly below the current caret block in a single undoable transaction.
     pub fn insert_paragraph_after_active(&mut self) -> bool {
+        self.commit_inline_reveal();
         let head = self.state.selection().head();
         let Ok(resolved) = self.state.doc().resolve(head) else {
             return false;
@@ -167,7 +182,10 @@ impl ProseEngine {
 
     /// Insert a fresh empty paragraph directly before the block at `node_pos`
     /// and move the caret into it in a single undoable transaction.
-    pub fn insert_paragraph_before_block(&mut self, node_pos: usize) -> bool {
+    pub fn insert_paragraph_before_block(&mut self, mut node_pos: usize) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         if self.state.doc().node_at(node_pos).is_none() {
             return false;
         }
@@ -190,7 +208,10 @@ impl ProseEngine {
         self.apply(tr)
     }
 
-    pub fn continue_after_block(&mut self, node_pos: usize) -> bool {
+    pub fn continue_after_block(&mut self, mut node_pos: usize) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;
         };
@@ -212,7 +233,10 @@ impl ProseEngine {
     }
 
     /// Place the caret inside the first textblock of the block starting at `node_pos`.
-    pub fn focus_block(&mut self, node_pos: usize) -> bool {
+    pub fn focus_block(&mut self, mut node_pos: usize) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         let doc = self.state.doc();
         let max = doc.content().size();
         let mut probe = (node_pos + 1).min(max);
@@ -233,6 +257,7 @@ impl ProseEngine {
         if !matches!(align, "left" | "center" | "right") {
             return false;
         }
+        self.commit_inline_reveal();
         let Some(rect) = selected_rect(&self.state) else {
             return false;
         };
@@ -274,6 +299,7 @@ impl ProseEngine {
     /// Delete the entire top-level block containing the current caret in one undoable transaction.
     pub fn delete_active_block(&mut self) -> bool {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         self.active_top_block_pos()
             .is_some_and(|pos| self.delete_block_at(pos))
     }
@@ -281,6 +307,7 @@ impl ProseEngine {
     /// Duplicate the top-level block containing the current caret above (`up = true`) or below.
     pub fn duplicate_active_block(&mut self, up: bool) -> bool {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let Some(node_pos) = self.active_top_block_pos() else {
             return false;
         };
@@ -304,7 +331,10 @@ impl ProseEngine {
         self.apply(tr)
     }
     /// Delete the top-level block at `node_pos`.
-    pub fn delete_block_at(&mut self, node_pos: usize) -> bool {
+    pub fn delete_block_at(&mut self, mut node_pos: usize) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;
         };
@@ -329,7 +359,10 @@ impl ProseEngine {
     }
 
     /// Duplicate the top-level block at `node_pos` right below it.
-    pub fn duplicate_block_at(&mut self, node_pos: usize) -> bool {
+    pub fn duplicate_block_at(&mut self, mut node_pos: usize) -> bool {
+        let mut pos_arr = [node_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        node_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(node_pos) else {
             return false;
         };
@@ -345,7 +378,10 @@ impl ProseEngine {
     /// - After a `listItem`: inserts an empty `listItem` in the same list.
     /// - After a `taskItem`: inserts an unchecked empty `taskItem` in the same task list.
     /// - After any other top-level block: inserts an empty `paragraph` directly below it.
-    pub fn insert_after_unit(&mut self, unit_pos: usize) -> bool {
+    pub fn insert_after_unit(&mut self, mut unit_pos: usize) -> bool {
+        let mut pos_arr = [unit_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        unit_pos = pos_arr[0];
         let Some(node) = self.state.doc().node_at(unit_pos) else {
             return false;
         };
@@ -387,6 +423,7 @@ impl ProseEngine {
     /// Lift the current selection out of any enclosing list (`listItem` / `taskItem`),
     /// used before converting a slash-inserted line into a heading, quote, code block, or table.
     pub fn lift_out_of_list(&mut self) {
+        self.commit_inline_reveal();
         for _ in 0..4 {
             let head = self.state.selection().head();
             let Ok(rpos) = self.state.doc().resolve(head) else {
@@ -412,6 +449,7 @@ impl ProseEngine {
     /// undoable transaction) and place the caret ready to continue writing below it.
     pub fn insert_image(&mut self, src: &str, alt: &str) -> bool {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let schema = self.state.schema();
         let Some(img_ty) = schema.node_type("image") else {
             return false;
@@ -520,6 +558,7 @@ impl ProseEngine {
     /// Set or clear the foreground text color (`color`) or background color (`backgroundColor`)
     /// on the current selection via the `textStyle` mark.
     pub fn set_text_style_color(&mut self, attr: &str, hex: Option<&str>) -> bool {
+        self.commit_inline_reveal();
         let other_attr = if attr == "color" {
             "backgroundColor"
         } else {
@@ -573,6 +612,7 @@ impl ProseEngine {
 
     /// Toggle inline math (`$formula$`) around the current non-empty selection.
     pub fn toggle_inline_math(&mut self) -> bool {
+        self.commit_inline_reveal();
         let sel = self.state.selection();
         if sel.empty() {
             return false;
@@ -623,6 +663,7 @@ impl ProseEngine {
 
     /// Convert the current block into a display math (`$$ ... $$`) raw LaTeX block.
     pub fn insert_math_block(&mut self) -> bool {
+        self.commit_inline_reveal();
         let schema = self.state.schema().clone();
         let Some(code_ty) = schema.node_type("codeBlock") else {
             return false;
@@ -642,6 +683,7 @@ impl ProseEngine {
     }
 
     pub fn insert_mermaid_block(&mut self) -> bool {
+        self.commit_inline_reveal();
         let schema = self.state.schema().clone();
         let Some(code_ty) = schema.node_type("codeBlock") else {
             return false;
@@ -660,6 +702,7 @@ impl ProseEngine {
     }
 
     pub fn insert_markmap_block(&mut self) -> bool {
+        self.commit_inline_reveal();
         let schema = self.state.schema().clone();
         let Some(code_ty) = schema.node_type("codeBlock") else {
             return false;
@@ -688,10 +731,12 @@ impl ProseEngine {
             return false;
         }
         self.cancel_preedit();
+        let mut bounds = [range.start, range.end];
+        self.commit_inline_reveal_mapping(&mut bounds);
         let doc = self.state.doc();
         let max = doc.content().size();
-        let from = range.start.min(max);
-        let to = range.end.min(max).max(from);
+        let from = bounds[0].min(max);
+        let to = bounds[1].min(max).max(from);
         let Some(link_ty) = self.state.schema().mark_type("link") else {
             return false;
         };
@@ -724,18 +769,28 @@ impl ProseEngine {
         );
 
         let end_pos = if from < to && existing_text == label {
-            // Strip any `code` mark (`excludes: "_"`) across `from..to` so explicit
-            // linking never becomes a silent no-op.
+            // Strip `code` if the schema excludes `link`, OR when converting a standalone
+            // unlinked code span (e.g. `` `CapEx` `` -> `[CapEx](term:)`) into a link,
+            // while preserving inline code nested inside multi-part phrases or existing links.
             if let Some(code_ty) = self.state.schema().mark_type("code") {
+                let excludes = code_ty.excludes(&link_ty) || link_ty.excludes(&code_ty);
                 let mut has_code = false;
+                let mut all_code = true;
+                let mut had_link = false;
                 doc.nodes_between(from, to, &mut |node, _, _, _| {
-                    if node.is_text() && code_ty.is_in_set(node.marks()).is_some() {
-                        has_code = true;
-                        return false;
+                    if node.is_text() {
+                        if code_ty.is_in_set(node.marks()).is_some() {
+                            has_code = true;
+                        } else {
+                            all_code = false;
+                        }
+                        if link_ty.is_in_set(node.marks()).is_some() {
+                            had_link = true;
+                        }
                     }
                     true
                 });
-                if has_code {
+                if has_code && (excludes || (all_code && !had_link)) {
                     let _ = tr.remove_mark(
                         from,
                         to,

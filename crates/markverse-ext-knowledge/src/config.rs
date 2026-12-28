@@ -1,6 +1,7 @@
 //! Independent extension configuration stored outside MarkVerse's upstream `appearance.conf`
 //! to prevent schema migration conflicts when tracking upstream updates.
 
+use crate::fs_guard;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -106,10 +107,14 @@ pub fn default_global_glossary_path() -> Option<PathBuf> {
 
 /// Load config from disk; returns defaults if missing, corrupt, or from an unknown future schema.
 pub fn load_config(path: &Path) -> ExtConfig {
+    if fs_guard::reject_managed_symlinks(path).is_err() {
+        return ExtConfig::default();
+    }
     let Ok(bytes) = fs::read(path) else {
         return ExtConfig::default();
     };
-    let Ok(raw) = serde_json::from_slice::<ExtConfig>(&bytes) else {
+    let Ok(raw) = serde_json::from_slice::<ExtConfig>(fs_guard::strip_utf8_bom_bytes(&bytes))
+    else {
         return ExtConfig::default();
     };
     if raw.schema_version > CONFIG_SCHEMA_VERSION {
@@ -121,8 +126,10 @@ pub fn load_config(path: &Path) -> ExtConfig {
 /// Atomically persist config via unique sibling temporary file + fsync + rename.
 pub fn save_config(path: &Path, config: &ExtConfig) -> Result<(), String> {
     let normalized = config.clone().normalized();
+    fs_guard::reject_managed_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
+        fs_guard::reject_managed_symlinks(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -231,6 +238,25 @@ mod tests {
         fs::write(&path, r#"{"schema_version": 99, "drawer_width": 600.0}"#).unwrap();
         let loaded = load_config(&path);
         assert_eq!(loaded, ExtConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_bom_prefixed_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-ext-cfg-bom-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ext-knowledge.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"schema_version": 1, "drawer_width": 612.0}"#);
+        fs::write(&path, bytes).unwrap();
+        let loaded = load_config(&path);
+        assert_eq!(loaded.drawer_width, 612.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

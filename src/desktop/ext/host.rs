@@ -10,9 +10,9 @@ use gpui_kit::{
 };
 use markverse_ext_knowledge::{
     chart_store::{
-        ChartIndex, DEFAULT_CHART_HEIGHT, ResolvedChart, clamp_chart_height,
-        extract_html_title_from_file, import_chart, replace_chart_html, resolve_chart,
-        suggest_chart_id, update_chart_meta,
+        ChartIndex, ChartScopeStamp, DEFAULT_CHART_HEIGHT, ResolvedChart, chart_scope_stamp,
+        clamp_chart_height, extract_html_title_from_file, import_chart, parse_chart_href,
+        replace_chart_html, resolve_chart, suggest_chart_id, update_chart_meta,
     },
     config::{
         DRAWER_WIDTH_DEFAULT, DRAWER_WIDTH_MAX, DRAWER_WIDTH_MIN, ExtConfig,
@@ -21,8 +21,8 @@ use markverse_ext_knowledge::{
     },
     drawer_store::{
         DrawerMeta, create_drawer, create_drawer_with_id, delete_drawer, generate_drawer_id,
-        list_drawers, migrate_doc_drawers, normalize_drawer_title, parse_drawer_href,
-        read_drawer_content, rename_drawer, save_drawer_content,
+        list_drawers, migrate_doc_drawers, migrate_folder_drawers, normalize_drawer_title,
+        parse_drawer_href, read_drawer_content, rename_drawer, save_drawer_content,
     },
     glossary::{
         GlossaryIndex, ResolvedTerm, TermEntry, TermScope, delete_term_from_file,
@@ -67,7 +67,7 @@ pub(super) struct TermPopoverState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ActiveDocKey {
+pub(super) struct ActiveDocKey {
     tab_id: usize,
     doc_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
@@ -104,9 +104,12 @@ pub(crate) struct ExtHost {
     pub(crate) last_viewport_h: f32,
     pub(super) drawer_dirty: bool,
     pub(super) drawer_last_saved_rev: u64,
+    drawer_last_scheduled_revs: (u64, u64),
     pub(super) drawer_save_gen: u64,
+    drawer_write_seq: Arc<AtomicU64>,
+    drawer_write_lock: Arc<Mutex<()>>,
     pub(super) drawer_status_text: Option<SharedString>,
-    pub(super) drawer_delete_confirm: Option<(String, String)>,
+    pub(super) drawer_delete_confirm: Option<(String, String, ActiveDocKey)>,
     pub(super) drawer_last_outside_closed: Option<(String, std::time::Instant)>,
     drawer_word_count_cache: Cell<Option<(u64, u64, usize)>>,
     pub(super) drawer_list_scroll: ScrollHandle,
@@ -130,6 +133,7 @@ pub(crate) struct ExtHost {
     pub(super) glossary_modal_open: bool,
     pub(super) glossary_modal_focus: FocusHandle,
     pub(super) glossary_search_input: Entity<InputState>,
+    _glossary_search_sub: Subscription,
     pub(super) glossary_term_input: Entity<InputState>,
     pub(super) glossary_def_input: Entity<InputState>,
     pub(super) glossary_list_scroll: ScrollHandle,
@@ -143,7 +147,10 @@ pub(crate) struct ExtHost {
 
     // Sidecar interactive HTML charts cache & modal state.
     pub(super) charts: Arc<ChartIndex>,
+    cached_charts_stamp: Option<(Option<PathBuf>, Option<PathBuf>, ChartScopeStamp)>,
+    chart_write_lock: Arc<Mutex<()>>,
     pub(super) chart_modal_open: bool,
+    pub(super) chart_modal_submitting: bool,
     pub(super) chart_modal_gen: u64,
     pub(super) chart_modal_focus: FocusHandle,
     pub(super) chart_id_input: Entity<InputState>,
@@ -153,7 +160,7 @@ pub(crate) struct ExtHost {
     pub(super) chart_list_scroll: ScrollHandle,
     pub(super) chart_modal_source_path: Option<PathBuf>,
     pub(super) chart_modal_editing_id: Option<String>,
-    pub(super) chart_modal_edit_delete_pos: Option<usize>,
+    pub(super) chart_modal_edit_delete_target: Option<(usize, String)>,
     pub(super) chart_modal_relocating: bool,
     pub(super) chart_modal_existing: Vec<ResolvedChart>,
     pub(super) chart_modal_from_drawer: bool,
@@ -178,6 +185,12 @@ impl ExtHost {
 
         let glossary_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索术语或解释…"));
+        let glossary_search_sub =
+            cx.subscribe_in(&glossary_search_input, window, |wb, _, ev, _, c| {
+                if matches!(ev, InputEvent::Change) && wb.ext_host.glossary_modal_open {
+                    c.notify();
+                }
+            });
         let glossary_term_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如：GPUI"));
         let glossary_def_input =
@@ -229,7 +242,10 @@ impl ExtHost {
             last_viewport_h: 760.0,
             drawer_dirty: false,
             drawer_last_saved_rev: 0,
+            drawer_last_scheduled_revs: (0, 0),
             drawer_save_gen: 0,
+            drawer_write_seq: Arc::new(AtomicU64::new(0)),
+            drawer_write_lock: Arc::new(Mutex::new(())),
             drawer_status_text: None,
             drawer_delete_confirm: None,
             drawer_last_outside_closed: None,
@@ -251,6 +267,7 @@ impl ExtHost {
             glossary_modal_open: false,
             glossary_modal_focus: cx.focus_handle(),
             glossary_search_input,
+            _glossary_search_sub: glossary_search_sub,
             glossary_term_input,
             glossary_def_input,
             glossary_list_scroll: ScrollHandle::new(),
@@ -262,7 +279,10 @@ impl ExtHost {
             glossary_error: None,
             glossary_modal_tab_id: None,
             charts: Arc::new(ChartIndex::default()),
+            cached_charts_stamp: None,
+            chart_write_lock: Arc::new(Mutex::new(())),
             chart_modal_open: false,
+            chart_modal_submitting: false,
             chart_modal_gen: 0,
             chart_modal_focus: cx.focus_handle(),
             chart_id_input,
@@ -272,7 +292,7 @@ impl ExtHost {
             chart_list_scroll: ScrollHandle::new(),
             chart_modal_source_path: None,
             chart_modal_editing_id: None,
-            chart_modal_edit_delete_pos: None,
+            chart_modal_edit_delete_target: None,
             chart_modal_relocating: false,
             chart_modal_existing: Vec::new(),
             chart_modal_from_drawer: false,
@@ -287,6 +307,11 @@ impl ExtHost {
 
     pub(crate) fn is_split_resizing(&self) -> bool {
         self.left_split_resizing
+    }
+
+    /// Whether any extension modal dialog (glossary, chart, or drawer delete confirmation) is active.
+    pub(crate) fn has_modal_open(&self) -> bool {
+        self.glossary_modal_open || self.chart_modal_open || self.drawer_delete_confirm.is_some()
     }
 
     pub(crate) fn max_left_drawer_height(&self, viewport_h: f32) -> f32 {
@@ -398,6 +423,24 @@ impl ExtHost {
             self.config.drawer_width.clamp(min_w, max_normal)
         }
     }
+
+    /// Reset all ephemeral open-drawer, resize, and confirmation fields uniformly.
+    fn clear_open_drawer_state(&mut self) {
+        self.open_drawer_id = None;
+        self.open_drawer_doc = None;
+        self.drawer_writer = None;
+        self._drawer_writer_sub = None;
+        self.drawer_expanded_90 = false;
+        self.drawer_dirty = false;
+        self.drawer_last_saved_rev = 0;
+        self.drawer_last_scheduled_revs = (0, 0);
+        self.drawer_status_text = None;
+        self.drawer_resizing = false;
+        self.drawer_resize_hover = false;
+        self.drawer_resize_anchor = None;
+        self.drawer_delete_confirm = None;
+        self.drawer_word_count_cache.set(None);
+    }
 }
 
 /// Extension host methods attached to `Workbench` so all upstream hooks remain 1-line calls.
@@ -408,6 +451,24 @@ impl Workbench {
             .memory_drawers
             .get(&tab_id)
             .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether the currently open floating drawer has unsaved edits or unsynced prose state.
+    pub(in crate::desktop) fn ext_has_unsaved_drawer_edits(&self, cx: &App) -> bool {
+        self.ext_host.drawer_dirty
+            || self
+                .ext_host
+                .drawer_writer
+                .as_ref()
+                .is_some_and(|dw| dw.read(cx).has_unsynced_prose())
+    }
+
+    /// Whether the given tab owns the open floating drawer with unsaved edits.
+    pub(in crate::desktop) fn ext_tab_owns_open_drawer(&self, tab_id: usize) -> bool {
+        self.ext_host
+            .open_drawer_doc
+            .as_ref()
+            .is_some_and(|k| k.tab_id == tab_id)
     }
 
     fn ext_has_memory_drawer(&self, tab_id: usize, drawer_id: &str) -> bool {
@@ -450,17 +511,17 @@ impl Workbench {
         }
     }
 
-    /// Migrate in-memory draft drawers for `tab_id` when that tab is saved to disk for the first time.
-    /// Works even if the user switched to another tab while the save was in flight, preserves original IDs,
-    /// and retains any failed items in memory for safe retry.
+    /// Migrate in-memory draft drawers for `tab_id` when that tab is saved to disk
+    /// (including retries after a prior partial failure). Preserves original IDs,
+    /// retains any failed items in memory, and returns `true` iff no memory drawers remain.
     pub(in crate::desktop) fn ext_on_tab_saved(
         &mut self,
         tab_id: usize,
-        prev_path: Option<&Path>,
+        _prev_path: Option<&Path>,
         new_path: &Path,
         cx: &mut Context<Self>,
-    ) {
-        if prev_path.is_none() {
+    ) -> bool {
+        if self.ext_tab_has_memory_drawers(tab_id) {
             // Flush current drawer into memory first if it belongs to this tab.
             if self
                 .ext_host
@@ -476,15 +537,27 @@ impl Workbench {
                 let ws = self.folder.as_deref();
                 let mut remaining = Vec::new();
                 let mut first_err: Option<String> = None;
-                for (meta, content) in mem_list {
-                    match create_drawer_with_id(new_path, ws, Some(&meta.id), &meta.title, &content)
-                    {
-                        Ok(_) => {}
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
+                {
+                    let _guard = self
+                        .ext_host
+                        .drawer_write_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (meta, content) in mem_list {
+                        match create_drawer_with_id(
+                            new_path,
+                            ws,
+                            Some(&meta.id),
+                            &meta.title,
+                            &content,
+                        ) {
+                            Ok(_) => {}
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                remaining.push((meta, content));
                             }
-                            remaining.push((meta, content));
                         }
                     }
                 }
@@ -533,6 +606,7 @@ impl Workbench {
             }
         }
         self.ext_sync_active_context(cx);
+        !self.ext_tab_has_memory_drawers(tab_id)
     }
 
     /// Synchronize extension context whenever active tab, document path, or workspace changes.
@@ -552,9 +626,10 @@ impl Workbench {
             self.ext_host.glossary_delete_confirm = None;
             self.ext_host.glossary_apply_selection = None;
             self.ext_host.chart_modal_open = false;
+            self.ext_host.chart_modal_submitting = false;
             self.ext_host.chart_modal_gen = self.ext_host.chart_modal_gen.wrapping_add(1);
             self.ext_host.chart_modal_editing_id = None;
-            self.ext_host.chart_modal_edit_delete_pos = None;
+            self.ext_host.chart_modal_edit_delete_target = None;
             self.ext_host.chart_modal_relocating = false;
             self.ext_host.chart_modal_error = None;
 
@@ -595,31 +670,22 @@ impl Workbench {
                 if let Some(ref open_id) = self.ext_host.open_drawer_id
                     && !self.ext_host.drawers.iter().any(|d| &d.id == open_id)
                 {
-                    self.ext_host.open_drawer_id = None;
-                    self.ext_host.open_drawer_doc = None;
-                    self.ext_host.drawer_writer = None;
-                    self.ext_host._drawer_writer_sub = None;
-                    self.ext_host.drawer_expanded_90 = false;
-                    self.ext_host.drawer_dirty = false;
-                    self.ext_host.drawer_word_count_cache.set(None);
+                    self.ext_host.clear_open_drawer_state();
+                    self.ext_host.drawer_last_outside_closed = None;
                 }
             } else {
                 // Switched to a different tab or document: close floating drawer cleanly.
-                self.ext_host.open_drawer_id = None;
-                self.ext_host.open_drawer_doc = None;
-                self.ext_host.drawer_writer = None;
-                self.ext_host._drawer_writer_sub = None;
-                self.ext_host.drawer_expanded_90 = false;
-                self.ext_host.drawer_dirty = false;
-                self.ext_host.drawer_status_text = None;
-                self.ext_host.drawer_delete_confirm = None;
-                self.ext_host.drawer_word_count_cache.set(None);
+                self.ext_host.clear_open_drawer_state();
+                self.ext_host.drawer_last_outside_closed = None;
+                self.ext_host.left_split_resizing = false;
+                self.ext_host.left_split_hover = false;
+                self.ext_host.left_split_anchor = None;
                 self.ext_host.active_doc = next_key;
                 self.ext_reload_drawers_list();
             }
         }
 
-        self.ext_reload_charts(cx);
+        self.ext_reload_charts(false, cx);
         self.ext_refresh_glossary(cx);
     }
 
@@ -638,7 +704,7 @@ impl Workbench {
         self.ext_sync_active_context(cx);
     }
 
-    /// Migrate sidecar drawer directory when a file is renamed inside MarkVerse.
+    /// Migrate sidecar drawer directory (single file or folder tree) when renamed inside MarkVerse.
     /// Caller should flush any pending drawer edits before mutating `tab.path`.
     pub(in crate::desktop) fn ext_on_file_renamed(
         &mut self,
@@ -646,20 +712,44 @@ impl Workbench {
         new_path: &Path,
         cx: &mut Context<Self>,
     ) {
-        if let Err(err) = migrate_doc_drawers(old_path, new_path, self.folder.as_deref()) {
+        self.ext_host
+            .drawer_write_seq
+            .fetch_add(1, Ordering::SeqCst);
+        let migrate_res = {
+            let _guard = self
+                .ext_host
+                .drawer_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if new_path.is_dir() {
+                migrate_folder_drawers(old_path, new_path, self.folder.as_deref())
+            } else {
+                migrate_doc_drawers(old_path, new_path, self.folder.as_deref())
+            }
+        };
+        if let Err(err) = migrate_res {
             self.notice = Some(format!("抽屉伴生目录迁移失败：{err}"));
         }
         self.ext_sync_active_context(cx);
     }
 
-    /// Reload sidecar chart index into memory once per context change / chart mutation
-    /// so `render_chart_card` never touches the filesystem during render frames.
-    fn ext_reload_charts(&mut self, cx: &mut Context<Self>) {
+    /// Reload sidecar chart index into memory ONLY when scope dirs/manifests changed (or `force`),
+    /// so tab switches and focus regains avoid re-statting up to 200 HTML files on the UI thread.
+    fn ext_reload_charts(&mut self, force: bool, cx: &mut Context<Self>) {
         let (doc_path, ws_root) = self.ext_active_doc_and_ws();
-        let next = Arc::new(ChartIndex::load(doc_path.as_deref(), ws_root.as_deref()));
-        let changed = *self.ext_host.charts != *next;
-        if changed {
-            self.ext_host.charts = next;
+        let next_stamp = (
+            doc_path.clone(),
+            ws_root.clone(),
+            chart_scope_stamp(doc_path.as_deref(), ws_root.as_deref()),
+        );
+        let mut changed = false;
+        if force || self.ext_host.cached_charts_stamp.as_ref() != Some(&next_stamp) {
+            let next = Arc::new(ChartIndex::load(doc_path.as_deref(), ws_root.as_deref()));
+            changed = *self.ext_host.charts != *next;
+            if changed {
+                self.ext_host.charts = next;
+            }
+            self.ext_host.cached_charts_stamp = Some(next_stamp);
         }
         let idx = Arc::clone(&self.ext_host.charts);
         for tab in &self.tabs {
@@ -784,7 +874,11 @@ impl Workbench {
                 .active_writer()
                 .map(|w| {
                     let raw = w.update(cx, |wr, _| wr.source_text());
-                    if raw.contains("*[") || raw.contains(":::term{") || raw.contains("- **") {
+                    if raw.contains("*[")
+                        || raw.contains(":::term{")
+                        || raw.contains("- **")
+                        || raw.contains("* **")
+                    {
                         parse_glossary_markdown(&raw, TermScope::Document)
                     } else {
                         Vec::new()
@@ -862,6 +956,7 @@ impl Workbench {
                     w.ext_auto_highlight_glossary = auto;
                     w.ext_doc_path = owner_doc;
                     w.ext_workspace_root = ws_root;
+                    w.prose.set_paste_link_schemes(&["drawer"]);
                     c.notify();
                 });
             }
@@ -930,17 +1025,110 @@ impl Workbench {
 
     /// Refresh sidecar drawers, charts & glossary from disk when the window regains focus
     /// (skipped for drawers if the open drawer currently has unsaved in-memory edits).
-    pub(in crate::desktop) fn ext_reload_from_disk_if_idle(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn ext_reload_from_disk_if_idle(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut any_changed = false;
-        if !self.ext_host.drawer_dirty {
+        let open_busy = self.ext_has_unsaved_drawer_edits(cx)
+            || self.ext_host.drawer_writer.as_ref().is_some_and(|dw| {
+                let r = dw.read(cx);
+                r.prose.preedit().is_some() || r.editor.marked_range().is_some()
+            });
+        if !open_busy {
             let prev = self.ext_host.drawers.clone();
             self.ext_reload_drawers_list();
             if self.ext_host.drawers != prev {
                 any_changed = true;
             }
+            if let (Some(open_id), Some(owner), Some(dw)) = (
+                self.ext_host.open_drawer_id.clone(),
+                self.ext_host.open_drawer_doc.clone(),
+                self.ext_host.drawer_writer.clone(),
+            ) && let Some(ref doc_path) = owner.doc_path
+                && !self.ext_has_memory_drawer(owner.tab_id, &open_id)
+            {
+                let disk_meta = if self.ext_host.active_doc.as_ref() == Some(&owner) {
+                    Ok(self
+                        .ext_host
+                        .drawers
+                        .iter()
+                        .find(|d| d.id == open_id)
+                        .cloned())
+                } else {
+                    list_drawers(doc_path, owner.workspace_root.as_deref())
+                        .map(|list| list.into_iter().find(|d| d.id == open_id))
+                };
+                match disk_meta {
+                    Ok(None) => {
+                        self.ext_host.clear_open_drawer_state();
+                        self.ext_clear_term_popover(cx);
+                        self.notice = Some("当前抽屉已在外部被删除".into());
+                        self.focus_writer(w, cx);
+                        any_changed = true;
+                    }
+                    Ok(Some(meta)) => {
+                        let title_focused = self
+                            .ext_host
+                            .drawer_title_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(w);
+                        if !title_focused {
+                            let cur_title = normalize_drawer_title(
+                                self.ext_host.drawer_title_input.read(cx).value().as_ref(),
+                            );
+                            if cur_title != meta.title {
+                                self.ext_host
+                                    .drawer_title_input
+                                    .update(cx, |s, c| s.set_value(meta.title.clone(), w, c));
+                                any_changed = true;
+                            }
+                        }
+                        if let Ok(disk_text) =
+                            read_drawer_content(doc_path, owner.workspace_root.as_deref(), &open_id)
+                        {
+                            let cur_text = dw.update(cx, |wr, _| wr.source_text());
+                            if disk_text != cur_text {
+                                let new_revs = dw.update(cx, |writer, c| {
+                                    writer.cancel_composition(w, c);
+                                    let saved_scroll = writer.scroll.offset();
+                                    let (start, old_end, new_end) = crate::document::changed_span(
+                                        writer.editor.document.source(),
+                                        &disk_text,
+                                    );
+                                    let _ = writer
+                                        .editor
+                                        .document
+                                        .replace(start..old_end, &disk_text[start..new_end]);
+                                    writer.editor.reproject();
+                                    writer.replace_prose_from_source();
+                                    writer.reveal = false;
+                                    writer.scroll_anim = None;
+                                    writer.scroll.set_offset(saved_scroll);
+                                    writer.prose_overlay_dirty = true;
+                                    c.notify();
+                                    (
+                                        writer.editor.document.revision(),
+                                        writer.prose.committed_revision(),
+                                    )
+                                });
+                                self.ext_host.drawer_dirty = false;
+                                self.ext_host.drawer_last_saved_rev = new_revs.0;
+                                self.ext_host.drawer_last_scheduled_revs = new_revs;
+                                self.ext_host.drawer_word_count_cache.set(None);
+                                self.ext_host.drawer_status_text = Some("已从磁盘同步".into());
+                                any_changed = true;
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
         }
         let prev_charts = Arc::clone(&self.ext_host.charts);
-        self.ext_reload_charts(cx);
+        self.ext_reload_charts(false, cx);
         if !Arc::ptr_eq(&prev_charts, &self.ext_host.charts) {
             any_changed = true;
         }
@@ -993,7 +1181,15 @@ impl Workbench {
         let next_num = self.ext_host.drawers.len() + 1;
         let default_title = format!("详细说明 {next_num}");
         let created = if let Some(ref doc_path) = key.doc_path {
-            match create_drawer(doc_path, key.workspace_root.as_deref(), &default_title, "") {
+            let res = {
+                let _guard = self
+                    .ext_host
+                    .drawer_write_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                create_drawer(doc_path, key.workspace_root.as_deref(), &default_title, "")
+            };
+            match res {
                 Ok(meta) => meta,
                 Err(err) => {
                     self.notice = Some(format!("新建抽屉失败：{err}"));
@@ -1040,13 +1236,21 @@ impl Workbench {
             fallback_title
         };
         let created = if let Some(ref doc_path) = key.doc_path {
-            match create_drawer_with_id(
-                doc_path,
-                key.workspace_root.as_deref(),
-                Some(drawer_id),
-                title,
-                "",
-            ) {
+            let res = {
+                let _guard = self
+                    .ext_host
+                    .drawer_write_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                create_drawer_with_id(
+                    doc_path,
+                    key.workspace_root.as_deref(),
+                    Some(drawer_id),
+                    title,
+                    "",
+                )
+            };
+            match res {
                 Ok(meta) => meta,
                 Err(err) => {
                     self.notice = Some(format!("创建抽屉失败：{err}"));
@@ -1144,16 +1348,22 @@ impl Workbench {
             wr.prose.set_paste_link_schemes(&["drawer"]);
         });
 
-        let initial_rev = writer.read(cx).editor.document.revision();
+        let initial_revs = {
+            let r = writer.read(cx);
+            (r.editor.document.revision(), r.prose.committed_revision())
+        };
         let sub = cx.subscribe_in(&writer, w, |wb, entity, ev, w, c| match ev {
             Changed::Text => {
                 wb.ext_clear_term_popover(c);
                 let r = entity.read(c);
-                // Check `has_unsynced_prose()` as well as editor doc revision so large
-                // drawers (>= 16 KiB) using async prose->editor sync never miss dirty tracking.
-                if r.has_unsynced_prose()
-                    || r.editor.document.revision() != wb.ext_host.drawer_last_saved_rev
+                let cur_revs = (r.editor.document.revision(), r.prose.committed_revision());
+                // Only reschedule debounce when document or committed prose revision actually
+                // changed; pure caret navigation emits `Changed::Text` without bumping revisions
+                // and must never starve the 350ms autosave timer.
+                if cur_revs != wb.ext_host.drawer_last_scheduled_revs
+                    && (r.has_unsynced_prose() || cur_revs.0 != wb.ext_host.drawer_last_saved_rev)
                 {
+                    wb.ext_host.drawer_last_scheduled_revs = cur_revs;
                     wb.ext_schedule_drawer_save(c);
                 }
             }
@@ -1221,7 +1431,12 @@ impl Workbench {
         self.ext_host.drawer_writer = Some(writer.clone());
         self.ext_host._drawer_writer_sub = Some(sub);
         self.ext_host.drawer_dirty = false;
-        self.ext_host.drawer_last_saved_rev = initial_rev;
+        self.ext_host.drawer_last_saved_rev = initial_revs.0;
+        self.ext_host.drawer_last_scheduled_revs = initial_revs;
+        self.ext_host.drawer_resizing = false;
+        self.ext_host.drawer_resize_hover = false;
+        self.ext_host.drawer_resize_anchor = None;
+        self.ext_host.drawer_delete_confirm = None;
         self.ext_host.drawer_word_count_cache.set(None);
         self.ext_host.drawer_status_text = Some(if !is_mem_drawer {
             "已同步".into()
@@ -1288,22 +1503,14 @@ impl Workbench {
         if self.ext_flush_drawer_now(cx).is_err() {
             return;
         }
-        let prev_id = self.ext_host.open_drawer_id.take();
-        self.ext_host.open_drawer_doc = None;
+        let prev_id = self.ext_host.open_drawer_id.clone();
+        self.ext_host.clear_open_drawer_state();
         self.ext_host.drawer_last_outside_closed = if record_outside_close {
             prev_id.map(|id| (id, std::time::Instant::now()))
         } else {
             None
         };
         self.ext_clear_term_popover(cx);
-        self.ext_host.drawer_writer = None;
-        self.ext_host._drawer_writer_sub = None;
-        self.ext_host.drawer_expanded_90 = false;
-        self.ext_host.drawer_dirty = false;
-        self.ext_host.drawer_resizing = false;
-        self.ext_host.drawer_resize_anchor = None;
-        self.ext_host.drawer_delete_confirm = None;
-        self.ext_host.drawer_word_count_cache.set(None);
         if restore_main_focus {
             self.focus_writer(w, cx);
         }
@@ -1402,7 +1609,15 @@ impl Workbench {
             return true;
         }
         if let Some(ref doc_path) = key.doc_path {
-            match rename_drawer(doc_path, key.workspace_root.as_deref(), &drawer_id, &clean) {
+            let res = {
+                let _guard = self
+                    .ext_host
+                    .drawer_write_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                rename_drawer(doc_path, key.workspace_root.as_deref(), &drawer_id, &clean)
+            };
+            match res {
                 Ok(updated) => {
                     if self.ext_host.active_doc.as_ref() == Some(&key)
                         && let Some(slot) =
@@ -1445,10 +1660,15 @@ impl Workbench {
                     if !wb.ext_host.drawer_dirty && !dw.read(c).has_unsynced_prose() {
                         return None;
                     }
-                    let (text, rev) = dw.update(c, |wr, _| {
+                    let (text, rev, prose_rev) = dw.update(c, |wr, _| {
                         wr.flush_prose_to_editor();
-                        (wr.source_text(), wr.editor.document.revision())
+                        (
+                            wr.source_text(),
+                            wr.editor.document.revision(),
+                            wr.prose.committed_revision(),
+                        )
                     });
+                    wb.ext_host.drawer_last_scheduled_revs = (rev, prose_rev);
                     let is_mem =
                         key.doc_path.is_none() || wb.ext_has_memory_drawer(key.tab_id, &drawer_id);
                     if is_mem {
@@ -1468,25 +1688,44 @@ impl Workbench {
                         c.notify();
                         return None;
                     }
-                    key.doc_path
-                        .clone()
-                        .map(|doc_path| (drawer_id, key, doc_path, text, rev))
+                    let write_seq = wb.ext_host.drawer_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let latest_seq = Arc::clone(&wb.ext_host.drawer_write_seq);
+                    let write_lock = Arc::clone(&wb.ext_host.drawer_write_lock);
+                    key.doc_path.clone().map(|doc_path| {
+                        (
+                            drawer_id, key, doc_path, text, rev, write_seq, latest_seq, write_lock,
+                        )
+                    })
                 })
                 .ok()
                 .flatten();
 
-            let Some((drawer_id, key, doc_path, text, rev)) = prep else {
+            let Some((drawer_id, key, doc_path, text, rev, write_seq, latest_seq, write_lock)) =
+                prep
+            else {
                 return;
             };
             let ws_root = key.workspace_root.clone();
             let id_bg = drawer_id.clone();
-            let save_res =
-                cx.background_executor()
-                    .spawn(async move {
-                        save_drawer_content(&doc_path, ws_root.as_deref(), &id_bg, &text)
-                    })
-                    .await;
+            let save_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if latest_seq.load(Ordering::SeqCst) != write_seq {
+                        return None;
+                    }
+                    Some(save_drawer_content(
+                        &doc_path,
+                        ws_root.as_deref(),
+                        &id_bg,
+                        &text,
+                    ))
+                })
+                .await;
 
+            let Some(save_res) = save_res else {
+                return;
+            };
             let _ = this.update(cx, |wb, c| {
                 if wb.ext_host.open_drawer_id.as_deref() != Some(drawer_id.as_str())
                     || wb.ext_host.open_drawer_doc.as_ref() != Some(&key)
@@ -1546,11 +1785,18 @@ impl Workbench {
             }
             return Ok(());
         }
-        // Invalidate any older debounced async save so it cannot overwrite newer status.
+        // Invalidate any older debounced async save so it cannot overwrite newer content or status.
         self.ext_host.drawer_save_gen = self.ext_host.drawer_save_gen.wrapping_add(1);
-        let (text, rev) = dw.update(cx, |wr, _| {
+        self.ext_host
+            .drawer_write_seq
+            .fetch_add(1, Ordering::SeqCst);
+        let (text, rev, prose_rev) = dw.update(cx, |wr, _| {
             wr.flush_prose_to_editor();
-            (wr.source_text(), wr.editor.document.revision())
+            (
+                wr.source_text(),
+                wr.editor.document.revision(),
+                wr.prose.committed_revision(),
+            )
         });
         let is_mem = key.doc_path.is_none() || self.ext_has_memory_drawer(key.tab_id, &drawer_id);
         let result: Result<Option<DrawerMeta>, String> = if is_mem {
@@ -1563,6 +1809,11 @@ impl Workbench {
                 Err("找不到对应的内存草稿抽屉".to_owned())
             }
         } else if let Some(ref doc_path) = key.doc_path {
+            let _guard = self
+                .ext_host
+                .drawer_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             save_drawer_content(doc_path, key.workspace_root.as_deref(), &drawer_id, &text)
                 .map(Some)
         } else {
@@ -1572,6 +1823,7 @@ impl Workbench {
             Ok(updated_meta) => {
                 self.ext_host.drawer_dirty = false;
                 self.ext_host.drawer_last_saved_rev = rev;
+                self.ext_host.drawer_last_scheduled_revs = (rev, prose_rev);
                 self.ext_host.drawer_status_text = Some(if !is_mem {
                     "已自动保存".into()
                 } else {
@@ -1599,10 +1851,22 @@ impl Workbench {
         &mut self,
         drawer_id: String,
         title: String,
+        from_open_drawer: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ext_host.drawer_delete_confirm = Some((drawer_id, title));
+        let target_key = if from_open_drawer {
+            self.ext_host
+                .open_drawer_doc
+                .clone()
+                .or_else(|| self.ext_host.active_doc.clone())
+        } else {
+            self.ext_host.active_doc.clone()
+        };
+        let Some(target_key) = target_key else {
+            return;
+        };
+        self.ext_host.drawer_delete_confirm = Some((drawer_id, title, target_key));
         w.focus(&self.ext_host.drawer_focus, cx);
         cx.notify();
     }
@@ -1627,34 +1891,40 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((drawer_id, _)) = self.ext_host.drawer_delete_confirm.take() else {
+        let Some((drawer_id, _, key)) = self.ext_host.drawer_delete_confirm.take() else {
             return;
         };
-        let Some(key) = self.ext_host.active_doc.clone() else {
-            return;
-        };
+        let deleting_open = self.ext_host.open_drawer_id.as_deref() == Some(drawer_id.as_str())
+            && self.ext_host.open_drawer_doc.as_ref() == Some(&key);
+        if deleting_open {
+            // Cancel any in-flight async save for this drawer before deleting so it can never resurrect it.
+            self.ext_host.drawer_save_gen = self.ext_host.drawer_save_gen.wrapping_add(1);
+            self.ext_host
+                .drawer_write_seq
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let is_mem = key.doc_path.is_none() || self.ext_has_memory_drawer(key.tab_id, &drawer_id);
         if is_mem {
             if let Some(list) = self.ext_host.memory_drawers.get_mut(&key.tab_id) {
                 list.retain(|(m, _)| m.id != drawer_id);
             }
-        } else if let Some(ref doc_path) = key.doc_path
-            && let Err(err) = delete_drawer(doc_path, key.workspace_root.as_deref(), &drawer_id)
-        {
-            self.notice = Some(format!("删除抽屉失败：{err}"));
-            cx.notify();
-            return;
+        } else if let Some(ref doc_path) = key.doc_path {
+            let del_res = {
+                let _guard = self
+                    .ext_host
+                    .drawer_write_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                delete_drawer(doc_path, key.workspace_root.as_deref(), &drawer_id)
+            };
+            if let Err(err) = del_res {
+                self.notice = Some(format!("删除抽屉失败：{err}"));
+                cx.notify();
+                return;
+            }
         }
-        if self.ext_host.open_drawer_id.as_deref() == Some(drawer_id.as_str()) {
-            self.ext_host.drawer_dirty = false;
-            self.ext_host.open_drawer_id = None;
-            self.ext_host.open_drawer_doc = None;
-            self.ext_host.drawer_writer = None;
-            self.ext_host._drawer_writer_sub = None;
-            self.ext_host.drawer_expanded_90 = false;
-            self.ext_host.drawer_resizing = false;
-            self.ext_host.drawer_resize_anchor = None;
-            self.ext_host.drawer_word_count_cache.set(None);
+        if deleting_open {
+            self.ext_host.clear_open_drawer_state();
             self.ext_clear_term_popover(cx);
             self.focus_writer(w, cx);
         }
@@ -2175,6 +2445,19 @@ impl Workbench {
 
         match scope {
             TermScope::Inline => {
+                if apply_range.is_none()
+                    && self
+                        .ext_host
+                        .glossary_editing_original
+                        .as_ref()
+                        .is_some_and(|(_, orig_scope)| *orig_scope != TermScope::Inline)
+                {
+                    self.ext_host.glossary_error = Some(
+                        "请先在正文选中词语后再创建「行内自带」解释，或保留原作用域更新".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 let href = format_term_href(Some(&definition));
                 if let Err(err) = self.ext_apply_term_link_to_writer(
                     from_drawer,
@@ -2278,11 +2561,13 @@ impl Workbench {
             }
         }
 
-        // Clean up the old term entry when renaming or migrating scope so a higher-priority
-        // stale entry cannot shadow the newly saved term.
+        // Clean up the old term entry when renaming or migrating between shared scopes
+        // (Document / Workspace / Global). Never delete a shared entry merely because
+        // the user attached a one-off `TermScope::Inline` explanation to one occurrence.
         let mut migration_warn: Option<String> = None;
         if let Some((orig_term, orig_scope)) = self.ext_host.glossary_editing_original.take()
             && orig_scope != TermScope::Inline
+            && scope != TermScope::Inline
             && (orig_scope != scope
                 || orig_term.trim().to_lowercase() != term.trim().to_lowercase())
             && let Err(err) = self.ext_remove_term_from_scope(&orig_term, orig_scope, w, cx)
@@ -2533,12 +2818,13 @@ impl Workbench {
             return;
         }
 
-        self.ext_reload_charts(cx);
+        self.ext_reload_charts(true, cx);
         self.ext_clear_term_popover(cx);
         self.ext_host.chart_modal_gen = self.ext_host.chart_modal_gen.wrapping_add(1);
         self.ext_host.chart_modal_open = true;
+        self.ext_host.chart_modal_submitting = false;
         self.ext_host.chart_modal_editing_id = None;
-        self.ext_host.chart_modal_edit_delete_pos = None;
+        self.ext_host.chart_modal_edit_delete_target = None;
         self.ext_host.chart_modal_relocating = false;
         self.ext_host.chart_modal_existing = self.ext_host.charts.all_entries().to_vec();
         self.ext_host.chart_modal_source_path = None;
@@ -2579,7 +2865,7 @@ impl Workbench {
             cx.notify();
             return;
         }
-        self.ext_reload_charts(cx);
+        self.ext_reload_charts(true, cx);
         let existing = self
             .ext_host
             .charts
@@ -2591,9 +2877,11 @@ impl Workbench {
         self.ext_clear_term_popover(cx);
         self.ext_host.chart_modal_gen = self.ext_host.chart_modal_gen.wrapping_add(1);
         self.ext_host.chart_modal_open = true;
+        self.ext_host.chart_modal_submitting = false;
         self.ext_host.chart_modal_source_path = None;
         self.ext_host.chart_modal_from_drawer = from_drawer;
-        self.ext_host.chart_modal_edit_delete_pos = delete_pos;
+        self.ext_host.chart_modal_edit_delete_target =
+            delete_pos.map(|pos| (pos, chart_id.to_owned()));
         self.ext_host.chart_modal_existing = self.ext_host.charts.all_entries().to_vec();
         self.ext_host.chart_modal_error = None;
         self.ext_host.chart_modal_tab_id = tab_id;
@@ -2748,9 +3036,10 @@ impl Workbench {
     ) {
         let from_drawer = self.ext_host.chart_modal_from_drawer;
         self.ext_host.chart_modal_open = false;
+        self.ext_host.chart_modal_submitting = false;
         self.ext_host.chart_modal_gen = self.ext_host.chart_modal_gen.wrapping_add(1);
         self.ext_host.chart_modal_editing_id = None;
-        self.ext_host.chart_modal_edit_delete_pos = None;
+        self.ext_host.chart_modal_edit_delete_target = None;
         self.ext_host.chart_modal_relocating = false;
         self.ext_host.chart_modal_source_path = None;
         self.ext_host.chart_modal_error = None;
@@ -2766,20 +3055,46 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(del_pos) = self.ext_host.chart_modal_edit_delete_pos else {
+        if self.ext_host.chart_modal_submitting {
+            return;
+        }
+        let Some((del_pos, expected_id)) = self.ext_host.chart_modal_edit_delete_target.clone()
+        else {
             self.ext_close_chart_modal(w, cx);
             return;
         };
         let from_drawer = self.ext_host.chart_modal_from_drawer;
+        let mut removed = false;
         if let Some(entity) = self.ext_target_writer(from_drawer) {
             entity.update(cx, |wr, c| {
-                if !wr.read_only && wr.is_prose_mode() && wr.prose.delete_block_at(del_pos) {
+                if wr.read_only || !wr.is_prose_mode() {
+                    return;
+                }
+                let matches_chart = wr
+                    .prose
+                    .doc()
+                    .node_at(del_pos)
+                    .filter(|n| n.child_count() == 1 && n.child(0).ty().name() == "image")
+                    .and_then(|n| {
+                        n.child(0)
+                            .attrs()
+                            .get("src")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(parse_chart_href)
+                    })
+                    .is_some_and(|id| id == expected_id);
+                if matches_chart && wr.prose.delete_block_at(del_pos) {
                     wr.selected_image = None;
                     wr.after_prose_edit(w, c);
+                    removed = true;
                 }
             });
         }
-        self.notice = Some("已从当前文档移除该图表引用".into());
+        self.notice = Some(if removed {
+            "已从当前文档移除该图表引用".into()
+        } else {
+            "目标图表位置已变动，请直接在正文中删除".into()
+        });
         self.ext_close_chart_modal(w, cx);
     }
 
@@ -2807,6 +3122,9 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ext_host.chart_modal_submitting {
+            return;
+        }
         if let Some(modal_tab) = self.ext_host.chart_modal_tab_id
             && self.active_tab().map(|t| t.id) != Some(modal_tab)
         {
@@ -2852,94 +3170,140 @@ impl Workbench {
         let height = clamp_chart_height(raw_height);
         let from_drawer = self.ext_host.chart_modal_from_drawer;
         let relocating = self.ext_host.chart_modal_relocating;
+        let expected_gen = self.ext_host.chart_modal_gen;
+        let expected_tab = self.ext_host.chart_modal_tab_id;
+        let write_lock = Arc::clone(&self.ext_host.chart_write_lock);
 
         if let Some(editing_id) = self.ext_host.chart_modal_editing_id.clone() {
-            if let Some(ref new_html) = self.ext_host.chart_modal_source_path
-                && let Err(err) =
-                    replace_chart_html(&doc_path, ws_root.as_deref(), &editing_id, new_html)
-            {
-                self.ext_host.chart_modal_error = Some(err.into());
-                cx.notify();
-                return;
-            }
-            match update_chart_meta(
-                &doc_path,
-                ws_root.as_deref(),
-                &editing_id,
-                &raw_title,
-                &raw_caption,
-                height,
-            ) {
-                Ok(updated) => {
-                    self.ext_reload_charts(cx);
-                    self.notice = Some(format!("已更新图表「{}」", updated.meta.title));
-                    self.ext_close_chart_modal(w, cx);
-                }
-                Err(err) => {
-                    self.ext_host.chart_modal_error = Some(err.into());
-                    cx.notify();
-                }
-            }
+            let new_html = self.ext_host.chart_modal_source_path.clone();
+            self.ext_host.chart_modal_submitting = true;
+            self.ext_host.chart_modal_error = None;
+            cx.notify();
+            cx.spawn_in(w, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref html_path) = new_html {
+                            replace_chart_html(
+                                &doc_path,
+                                ws_root.as_deref(),
+                                &editing_id,
+                                html_path,
+                            )?;
+                        }
+                        update_chart_meta(
+                            &doc_path,
+                            ws_root.as_deref(),
+                            &editing_id,
+                            &raw_title,
+                            &raw_caption,
+                            height,
+                        )
+                    })
+                    .await;
+                let _ = this.update_in(cx, |wb, w, c| {
+                    if !wb.ext_host.chart_modal_open || wb.ext_host.chart_modal_gen != expected_gen
+                    {
+                        return;
+                    }
+                    wb.ext_host.chart_modal_submitting = false;
+                    match res {
+                        Ok(updated) => {
+                            wb.ext_reload_charts(true, c);
+                            wb.notice = Some(format!("已更新图表「{}」", updated.meta.title));
+                            wb.ext_close_chart_modal(w, c);
+                        }
+                        Err(err) => {
+                            wb.ext_host.chart_modal_error = Some(err.into());
+                            c.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
             return;
         }
 
-        // Import / relocate mode
+        // Import / relocate mode: never silently overwrite an existing chart ID on a fresh import.
         let Some(src_html) = self.ext_host.chart_modal_source_path.clone() else {
             self.ext_host.chart_modal_error = Some("请先点击「选择文件…」选取 HTML 图表".into());
             cx.notify();
             return;
         };
 
-        let req_id = (!raw_id.is_empty()).then_some(raw_id.as_str());
-        let allow_overwrite =
-            relocating || req_id.and_then(|id| self.ext_host.charts.get(id)).is_some();
+        let req_id_opt = (!raw_id.is_empty()).then_some(raw_id);
+        let allow_overwrite = relocating;
+        self.ext_host.chart_modal_submitting = true;
+        self.ext_host.chart_modal_error = None;
+        cx.notify();
 
-        match import_chart(
-            &doc_path,
-            ws_root.as_deref(),
-            &src_html,
-            req_id,
-            &raw_title,
-            &raw_caption,
-            height,
-            allow_overwrite,
-        ) {
-            Ok(imported) => {
-                self.ext_reload_charts(cx);
-                let already_present = relocating
-                    || self
-                        .ext_target_writer(from_drawer)
-                        .map(|wr| {
-                            wr.update(cx, |w, _| {
-                                w.source_text()
-                                    .contains(&format!("(chart:{})", imported.meta.id))
-                            })
-                        })
-                        .unwrap_or(false);
-                if !allow_overwrite || !already_present {
-                    self.ext_insert_chart_markdown_into_writer(
-                        from_drawer,
-                        &imported.meta.id,
-                        &imported.meta.title,
-                        w,
-                        cx,
-                    );
-                }
-                self.notice = Some(if relocating {
-                    format!("已重新关联交互图表 `chart:{}`", imported.meta.id)
-                } else {
-                    format!(
-                        "已归档交互图表 `chart:{}` 至 .markverse/charts/",
-                        imported.meta.id
+        cx.spawn_in(w, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    import_chart(
+                        &doc_path,
+                        ws_root.as_deref(),
+                        &src_html,
+                        req_id_opt.as_deref(),
+                        &raw_title,
+                        &raw_caption,
+                        height,
+                        allow_overwrite,
                     )
-                });
-                self.ext_close_chart_modal(w, cx);
-            }
-            Err(err) => {
-                self.ext_host.chart_modal_error = Some(err.into());
-                cx.notify();
-            }
-        }
+                })
+                .await;
+            let _ = this.update_in(cx, |wb, w, c| {
+                if !wb.ext_host.chart_modal_open || wb.ext_host.chart_modal_gen != expected_gen {
+                    return;
+                }
+                wb.ext_host.chart_modal_submitting = false;
+                match res {
+                    Ok(imported) => {
+                        wb.ext_reload_charts(true, c);
+                        let same_tab =
+                            expected_tab.is_none() || wb.active_tab().map(|t| t.id) == expected_tab;
+                        if same_tab {
+                            let already_present = relocating
+                                || wb
+                                    .ext_target_writer(from_drawer)
+                                    .map(|wr| {
+                                        wr.update(c, |w, _| {
+                                            w.source_text()
+                                                .contains(&format!("(chart:{})", imported.meta.id))
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if !allow_overwrite || !already_present {
+                                wb.ext_insert_chart_markdown_into_writer(
+                                    from_drawer,
+                                    &imported.meta.id,
+                                    &imported.meta.title,
+                                    w,
+                                    c,
+                                );
+                            }
+                        }
+                        wb.notice = Some(if relocating {
+                            format!("已重新关联交互图表 `chart:{}`", imported.meta.id)
+                        } else {
+                            format!(
+                                "已归档交互图表 `chart:{}` 至 .markverse/charts/",
+                                imported.meta.id
+                            )
+                        });
+                        wb.ext_close_chart_modal(w, c);
+                    }
+                    Err(err) => {
+                        wb.ext_host.chart_modal_error = Some(err.into());
+                        c.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn ext_insert_chart_markdown_into_writer(
@@ -3223,7 +3587,8 @@ pub(crate) fn resolve_term_at_pos(
     let doc = prose.doc();
     let rpos = doc.resolve(pos).ok()?;
     let parent = rpos.parent();
-    if !parent.inline_content() || parent.ty().name() == "codeBlock" {
+    // Auto-highlight is intentionally disabled on code blocks and headings (matching `blocks.rs`).
+    if !parent.inline_content() || matches!(parent.ty().name(), "codeBlock" | "heading") {
         return None;
     }
     let block_start = rpos.start(rpos.depth);
@@ -3232,10 +3597,22 @@ pub(crate) fn resolve_term_at_pos(
     let mut occupied: Vec<Range<usize>> = Vec::new();
     let mut target_byte: Option<usize> = None;
     let mut cur_u16 = 0usize;
+    let mut prev_text_marks: Option<&[crate::rich_editor::model::Mark]> = None;
 
     for i in 0..parent.child_count() {
         let child = parent.child(i);
         if child.is_text() {
+            let marks = child.marks();
+            // Render-time auto-highlighting runs per text child (does not cross mark boundaries
+            // such as bold/italic); insert a barrier so hover/click matches rendered capsules 1:1.
+            if let Some(prev) = prev_text_marks
+                && prev != marks
+            {
+                let b = text.len();
+                text.push('\u{FFFC}');
+                occupied.push(b..text.len());
+            }
+            prev_text_marks = Some(marks);
             let s = child.text().unwrap_or("");
             let byte_start = text.len();
             let u16_len = s.encode_utf16().count();
@@ -3252,8 +3629,7 @@ pub(crate) fn resolve_term_at_pos(
                 }
                 target_byte = Some(byte_start + rel_b);
             }
-            let blocked = child
-                .marks()
+            let blocked = marks
                 .iter()
                 .any(|m| matches!(m.ty().name(), "code" | "link" | "raw"));
             text.push_str(s);
@@ -3266,17 +3642,25 @@ pub(crate) fn resolve_term_at_pos(
             }
             cur_u16 += u16_len;
         } else if child.ty().name() == "hardBreak" {
+            prev_text_marks = None;
             let b = text.len();
             text.push('\n');
             occupied.push(b..b + 1);
             cur_u16 += 1;
         } else {
+            prev_text_marks = None;
             // Preserve UTF-16 offset alignment across non-text inline leaf nodes (e.g. inline images).
             let b = text.len();
             text.push('\u{FFFC}');
             occupied.push(b..text.len());
             cur_u16 += child.node_size();
         }
+    }
+
+    // Never auto-trigger popovers inside a glossary definition line (`*[Term]: def`) even when
+    // the local hover window starts past column 0.
+    if markverse_ext_knowledge::glossary::parse_abbr_line(&text).is_some() {
+        return None;
     }
 
     let tb = target_byte?;
@@ -3313,4 +3697,112 @@ pub(crate) fn resolve_term_at_pos(
                 None,
             )
         })
+}
+
+/// Extension-owned direct-click target (drawer link or glossary term) probed
+/// before `Writer::mouse_down` mutates selection, keeping upstream `navigation.rs`
+/// free of extension URI parsing and duplicate event dispatch.
+pub(crate) enum ExtDirectClick {
+    Drawer {
+        id: String,
+        title: String,
+    },
+    Term {
+        resolved: ResolvedTerm,
+        prose_range: Option<Range<usize>>,
+    },
+}
+
+impl ExtDirectClick {
+    pub(crate) fn probe(
+        prose: &crate::prose_engine::ProseEngine,
+        pos: usize,
+        glossary: &GlossaryIndex,
+        auto_highlight: bool,
+    ) -> Option<Self> {
+        if let Some((_, _, label, href)) = prose.link_info_at(pos)
+            && let Some(id) = markverse_ext_knowledge::drawer_store::parse_drawer_href(&href)
+        {
+            return Some(Self::Drawer { id, title: label });
+        }
+        resolve_term_at_pos(prose, pos, glossary, auto_highlight).map(|(resolved, prose_range)| {
+            Self::Term {
+                resolved,
+                prose_range,
+            }
+        })
+    }
+
+    pub(crate) fn is_ext_href(href: &str) -> bool {
+        markverse_ext_knowledge::glossary::parse_term_href(href).is_some()
+            || markverse_ext_knowledge::drawer_store::parse_drawer_href(href).is_some()
+    }
+
+    pub(crate) fn into_changed(self, anchor: Point<Pixels>) -> crate::desktop::writer::Changed {
+        match self {
+            Self::Drawer { id, title } => {
+                crate::desktop::writer::Changed::OpenDrawerLink { id, title }
+            }
+            Self::Term {
+                resolved,
+                prose_range,
+            } => crate::desktop::writer::Changed::ClickTerm(crate::desktop::ext::TermHit {
+                resolved,
+                prose_range,
+                anchor,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prose_engine::ProseEngine;
+
+    fn sample_glossary() -> GlossaryIndex {
+        GlossaryIndex::build(
+            Vec::new(),
+            vec![TermEntry {
+                id: None,
+                term: "PE".into(),
+                definition: "市盈率".into(),
+                scope: TermScope::Workspace,
+            }],
+            Vec::new(),
+        )
+    }
+
+    #[::core::prelude::v1::test]
+    fn resolve_term_at_pos_matches_renderer_boundaries_for_headings_marks_and_abbr() {
+        let glossary = sample_glossary();
+        let u16_pos = |plain: &str, byte_idx: usize| -> usize {
+            1 + crate::rich_editor::model::utf16_len(&plain[..byte_idx])
+        };
+
+        // 1. Heading suppresses auto-highlighted `PE`, but still honors explicit `[PE](term:)`.
+        let heading = ProseEngine::from_markdown("## 观察 PE 与 [PE](term:)\n");
+        let plain = heading.doc().text_content();
+        let first_pe = u16_pos(&plain, plain.find("PE").unwrap());
+        assert!(resolve_term_at_pos(&heading, first_pe, &glossary, true).is_none());
+        let second_pe = u16_pos(&plain, plain.rfind("PE").unwrap());
+        let explicit = resolve_term_at_pos(&heading, second_pe, &glossary, true)
+            .expect("explicit term in heading must still resolve");
+        assert!(explicit.0.explicit);
+        assert_eq!(explicit.0.definition.as_deref(), Some("市盈率"));
+
+        // 2. Cross-mark split `**P**E` must NOT trigger auto-highlight hover/click.
+        let split_mark = ProseEngine::from_markdown("观察 **P**E 指标\n");
+        let split_plain = split_mark.doc().text_content();
+        let p_pos = u16_pos(&split_plain, split_plain.find("PE").unwrap());
+        assert!(resolve_term_at_pos(&split_mark, p_pos, &glossary, true).is_none());
+
+        // 3. Long `*[Term]: ...` glossary definition line never spawns a ghost popover.
+        let abbr = ProseEngine::from_markdown(
+            "*[PE]: 这是一段很长的定义说明文本，故意写长以超过局部扫描窗口半径，并在尾部再提一次 PE\n",
+        );
+        let abbr_plain = abbr.doc().text_content();
+        let tail_pe = u16_pos(&abbr_plain, abbr_plain.rfind("PE").unwrap());
+        assert!(resolve_term_at_pos(&abbr, tail_pe, &glossary, true).is_none());
+    }
 }

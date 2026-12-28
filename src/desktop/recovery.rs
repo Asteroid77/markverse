@@ -897,8 +897,17 @@ impl Workbench {
         c.notify();
     }
     pub(super) fn save_next_and_quit(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if self.ext_flush_drawer_now(c).is_err() {
+            self.save_and_exit = false;
+            self.quit_after_close = false;
+            return;
+        }
         self.save_and_exit = true;
-        if let Some(index) = self.tabs.iter().position(|t| t.dirty(c)) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.dirty(c) || self.ext_tab_has_memory_drawers(t.id))
+        {
             self.active = index;
             self.save(false, None, w, c);
         } else {

@@ -4,6 +4,7 @@
 //! `![Chart Title](chart:<id>)`, while storing the HTML chart files and structured
 //! metadata (`title`, `caption`, `height`, `file`) inside `.markverse/charts/manifest.json`.
 
+use crate::fs_guard;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -102,7 +103,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Validate a chart id/filename component to prevent path traversal.
+/// Validate a chart id/filename component to prevent path traversal and OS-reserved names.
 pub fn is_safe_chart_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 90
@@ -110,6 +111,7 @@ pub fn is_safe_chart_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         && !s.contains("..")
         && !s.starts_with('.')
+        && !fs_guard::is_windows_reserved_stem(s)
 }
 
 /// Parse a Markdown image/link href to determine if it references a sidecar chart (`chart:<id>`).
@@ -172,17 +174,36 @@ pub fn extract_html_title(html: &str) -> Option<String> {
     };
     let lower = prefix.to_ascii_lowercase();
     let lower_bytes = lower.as_bytes();
-    let mut search_from = 0usize;
-    let start_tag = loop {
-        let rel = lower[search_from..].find("<title")?;
-        let pos = search_from + rel;
-        let next = lower_bytes.get(pos + 6).copied();
-        if matches!(next, Some(b'>') | Some(b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
-            break pos;
+    let mut i = 0usize;
+    let after_open = loop {
+        if i >= lower_bytes.len() {
+            return None;
         }
-        search_from = pos + 6;
+        let rel = lower[i..].find('<')?;
+        let pos = i + rel;
+        if let Some(after_comment) = lower[pos..].strip_prefix("<!--") {
+            let comment_end = after_comment.find("-->")?;
+            i = pos + 4 + comment_end + 3;
+            continue;
+        }
+        if lower[pos..].starts_with("<title")
+            && matches!(
+                lower_bytes.get(pos + 6).copied(),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            )
+        {
+            let gt_rel = lower[pos..].find('>')?;
+            let open_end = pos + gt_rel;
+            let open_inner = lower[pos + 6..open_end].trim_end();
+            if open_inner.ends_with('/') {
+                // Skip self-closing `<title/>` tags cleanly.
+                i = open_end + 1;
+                continue;
+            }
+            break open_end + 1;
+        }
+        i = pos + 1;
     };
-    let after_open = lower[start_tag..].find('>')? + start_tag + 1;
     let end_tag = lower[after_open..].find("</title>")? + after_open;
     let raw = prefix.get(after_open..end_tag)?.trim();
     if raw.is_empty() {
@@ -315,17 +336,15 @@ pub fn candidate_charts_dirs(
                 break;
             }
             push_unique(p.join(".markverse").join("charts"));
-            if doc_in_ws
-                && let Some(ws) = workspace_root
+            if !doc_in_ws {
+                // Standalone / outside-workspace documents stay strictly scoped to their own
+                // directory rather than climbing up into unrelated parent `.markverse/charts/`.
+                break;
+            }
+            if let Some(ws) = workspace_root
                 && p == ws
             {
                 break;
-            }
-            if !doc_in_ws && workspace_root.is_some() {
-                // Keep outside-workspace documents scoped to their own directory tree without
-                // bleeding into an unrelated workspace root.
-                cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
-                continue;
             }
             cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
         }
@@ -336,6 +355,37 @@ pub fn candidate_charts_dirs(
         push_unique(ws.join(".markverse").join("charts"));
     }
     dirs
+}
+
+/// Lightweight directory + `manifest.json` `(mtime, size)` stamp across all candidate chart
+/// scopes so the UI thread can skip redundant JSON parses and 200-file `lstat` loops on tab
+/// switches and window focus regains when nothing on disk changed.
+pub type ChartScopeStamp = Vec<(
+    PathBuf,
+    Option<(SystemTime, u64)>,
+    Option<(SystemTime, u64)>,
+)>;
+
+fn stat_path_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+pub fn chart_scope_stamp(
+    doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> ChartScopeStamp {
+    candidate_charts_dirs(doc_path, workspace_root)
+        .into_iter()
+        .map(|dir| {
+            let dir_stamp = stat_path_stamp(&dir);
+            let manifest_stamp = dir_stamp
+                .as_ref()
+                .and_then(|_| stat_path_stamp(&manifest_path(&dir)));
+            (dir, dir_stamp, manifest_stamp)
+        })
+        .collect()
 }
 
 fn manifest_path(dir: &Path) -> PathBuf {
@@ -349,8 +399,10 @@ fn is_real_regular_file(path: &Path) -> bool {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs_guard::reject_managed_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建图表目录失败: {e}"))?;
+        fs_guard::reject_managed_symlinks(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -388,6 +440,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn load_manifest(dir: &Path) -> Result<Option<ChartManifest>, String> {
     let path = manifest_path(dir);
+    fs_guard::reject_managed_symlinks(&path)?;
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -401,7 +454,8 @@ fn load_manifest(dir: &Path) -> Result<Option<ChartManifest>, String> {
     }
     let bytes = fs::read(&path).map_err(|e| format!("读取图表清单失败: {e}"))?;
     let mut manifest: ChartManifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("图表清单 JSON 无效: {e}"))?;
+        serde_json::from_slice(fs_guard::strip_utf8_bom_bytes(&bytes))
+            .map_err(|e| format!("图表清单 JSON 无效: {e}"))?;
     if manifest.schema_version > CHART_MANIFEST_SCHEMA_VERSION {
         return Err(format!("不支持的图表清单版本: {}", manifest.schema_version));
     }
@@ -563,6 +617,16 @@ pub fn import_chart(
     };
 
     let already_exists = manifest.charts.iter().any(|c| c.id == id);
+    let case_collision = !already_exists
+        && manifest
+            .charts
+            .iter()
+            .any(|c| c.id.eq_ignore_ascii_case(&id));
+    if case_collision {
+        return Err(format!(
+            "图表 ID `{id}` 与已有条目仅大小写不同，为保证跨平台兼容请更换 ID"
+        ));
+    }
     if !already_exists && manifest.charts.len() >= MAX_CHARTS_PER_SCOPE {
         return Err(format!(
             "当前工作区图表数量已达上限（{MAX_CHARTS_PER_SCOPE}）"
@@ -583,6 +647,7 @@ pub fn import_chart(
             .ok()
             .zip(fs::canonicalize(&dest_html).ok())
             .is_some_and(|(a, b)| a == b);
+    let created_new_file = !already_exists && !same_file;
     if !same_file {
         atomic_write(&dest_html, &bytes)?;
     }
@@ -609,7 +674,12 @@ pub fn import_chart(
     } else {
         manifest.charts.push(meta.clone());
     }
-    save_manifest(&dir, &manifest)?;
+    if let Err(err) = save_manifest(&dir, &manifest) {
+        if created_new_file {
+            let _ = fs::remove_file(&dest_html);
+        }
+        return Err(err);
+    }
 
     Ok(ResolvedChart {
         meta,
@@ -839,6 +909,78 @@ mod tests {
         assert_eq!(imported.meta.title, "&lt;Test>");
         assert!(extract_html_title("<title>&nbsp; </title>").is_none());
         assert!(extract_html_title("<titlebar>Ignored</titlebar>").is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guards_commented_title_outside_ancestor_reserved_ids_case_collision_and_bom() {
+        let root = temp_dir("guards");
+        // Commented-out `<title>` and self-closing `<title/>` must be skipped.
+        assert_eq!(
+            extract_html_title("<!-- <title>Fake</title> --><title/> <title>Real Title</title>")
+                .as_deref(),
+            Some("Real Title")
+        );
+
+        // Windows reserved IDs must be rejected.
+        assert!(parse_chart_href("chart:CON").is_none());
+        assert!(parse_chart_href("chart:com1.v2").is_none());
+
+        // Document outside workspace must NOT climb up to parent directory's `.markverse/charts`.
+        let ws = root.join("workspace");
+        let parent_charts = root.join(".markverse/charts");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&parent_charts).unwrap();
+        fs::write(
+            parent_charts.join("manifest.json"),
+            r#"{"schema_version":1,"charts":[{"id":"leak","title":"Leak","file":"leak.html","caption":"","height":760,"updated_at_ms":1}]}"#,
+        )
+        .unwrap();
+        fs::write(parent_charts.join("leak.html"), "<html>leak</html>").unwrap();
+        let outside_doc = root.join("solo/doc.md");
+        fs::create_dir_all(outside_doc.parent().unwrap()).unwrap();
+        fs::write(&outside_doc, "# Solo\n").unwrap();
+        assert!(resolve_chart("leak", Some(&outside_doc), Some(&ws)).is_none());
+
+        // BOM-prefixed manifest loads cleanly, and case-insensitive ID collision is rejected.
+        let src = root.join("chart.html");
+        fs::write(&src, "<html><title>Chart</title></html>").unwrap();
+        let doc_in_ws = ws.join("note.md");
+        fs::write(&doc_in_ws, "# Note\n").unwrap();
+        import_chart(
+            &doc_in_ws,
+            Some(&ws),
+            &src,
+            Some("AlphaChart"),
+            "",
+            "",
+            760,
+            false,
+        )
+        .unwrap();
+        assert!(
+            import_chart(
+                &doc_in_ws,
+                Some(&ws),
+                &src,
+                Some("alphachart"),
+                "",
+                "",
+                760,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            import_chart(&doc_in_ws, Some(&ws), &src, Some("NUL"), "", "", 760, false).is_err()
+        );
+
+        let manifest_file = ws.join(".markverse/charts/manifest.json");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend(fs::read(&manifest_file).unwrap());
+        fs::write(&manifest_file, bom_bytes).unwrap();
+        assert!(resolve_chart("AlphaChart", Some(&doc_in_ws), Some(&ws)).is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

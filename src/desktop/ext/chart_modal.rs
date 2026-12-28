@@ -24,7 +24,8 @@ pub(in crate::desktop) fn render_chart_modal(
     let label_fs = (ui - 1.5).clamp(11.0, 13.5);
     let hint_fs = (ui - 2.0).clamp(10.5, 13.0);
     let is_edit = wb.ext_host.chart_modal_editing_id.is_some();
-    let can_remove_ref = is_edit && wb.ext_host.chart_modal_edit_delete_pos.is_some();
+    let can_remove_ref = is_edit && wb.ext_host.chart_modal_edit_delete_target.is_some();
+    let submitting = wb.ext_host.chart_modal_submitting;
     let existing_charts = if !is_edit {
         wb.ext_host.chart_modal_existing.as_slice()
     } else {
@@ -357,7 +358,9 @@ pub(in crate::desktop) fn render_chart_modal(
         .child(
             UiButton::new(
                 "ext-chart-submit",
-                if is_edit {
+                if submitting {
+                    "处理中…"
+                } else if is_edit {
                     "保存修改"
                 } else {
                     "导入并插入"
@@ -367,6 +370,7 @@ pub(in crate::desktop) fn render_chart_modal(
             .tone(ButtonTone::Primary)
             .scale(ButtonScale::Sm)
             .icon("check")
+            .disabled(submitting)
             .on_click(cx.listener(|s, _, w, c| s.ext_submit_chart_modal(w, c))),
         );
 

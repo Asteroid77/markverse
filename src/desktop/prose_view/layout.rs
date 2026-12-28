@@ -110,6 +110,17 @@ pub(in crate::desktop) struct TableResize {
 /// (rendering only the visible window + generous overscan with measured/estimated spacers).
 pub(in crate::desktop) const VIRTUALIZE_THRESHOLD: usize = 140;
 
+/// Layout metrics snapshot governing cached per-block heights in `ProseLayout`.
+/// Any change invalidates stale measured heights so spacers stay accurate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::desktop) struct LayoutMetricsKey {
+    pub prose_size: f32,
+    pub effective_col: f32,
+    pub line_height_ratio: f32,
+    pub responsive_table_cards: bool,
+    pub table_container_w: f32,
+}
+
 /// Shared layout geometry collected during `prepaint` across all rendered
 /// `TextBlockElement`s in the current frame.
 #[derive(Default)]
@@ -124,11 +135,21 @@ pub(in crate::desktop) struct ProseLayout {
     pub table_cols: Vec<(usize, usize, Bounds<Pixels>)>,
     /// Persistent per-top-level-block height cache (in px) for large-document virtualization.
     pub measured_heights: Vec<f32>,
-    /// Frame-local `(block_index, min_top, max_bottom)` spans so multi-unit lists accumulate cleanly.
-    frame_block_spans: Vec<(usize, f32, f32)>,
-    pub cached_metrics: (f32, f32),
+    /// Structural-sharing `Arc`-backed top-level nodes matching `measured_heights` so
+    /// multi-block pastes/replacements preserve untouched heights exactly and invalidate
+    /// only modified/inserted blocks.
+    measured_nodes: Vec<Option<crate::rich_editor::model::Node>>,
+    /// Frame-local `(block_index, min_top, max_bottom, outer_margin_sum)` spans so
+    /// multi-unit lists accumulate their true vertical footprint cleanly.
+    frame_block_spans: Vec<(usize, f32, f32, f32)>,
+    pub cached_metrics: LayoutMetricsKey,
     pub total_blocks: usize,
     pub last_virtual_scroll_y: f32,
+    /// `ProseEngine::revision()` captured when this frame's `TextBlockElement`s were laid out.
+    pub layout_prose_rev: u64,
+    /// Scroll offset (`-scroll.offset().y`) captured when this frame's `TextBlockElement`s were
+    /// laid out, enabling exact screen-Y compensation if scroll mutates before the next prepaint.
+    pub layout_scroll_y: f32,
 }
 
 impl ProseLayout {
@@ -149,9 +170,10 @@ impl ProseLayout {
     /// inserted or removed around `pivot_block`, preserving measured heights of
     /// all untouched blocks so pressing Enter/Backspace in large documents does
     /// not wipe the height cache and cause scroll jumps.
+    #[cfg(test)]
     pub fn reconcile_measured_heights(
         &mut self,
-        metrics: (f32, f32),
+        metrics: LayoutMetricsKey,
         total_blocks: usize,
         pivot_block: usize,
     ) {
@@ -159,8 +181,10 @@ impl ProseLayout {
             self.cached_metrics = metrics;
             self.measured_heights.clear();
             self.measured_heights.resize(total_blocks, 0.0);
+            self.measured_nodes.clear();
             return;
         }
+        self.measured_nodes.clear();
         let old_len = self.measured_heights.len();
         if old_len < total_blocks {
             let added = total_blocks - old_len;
@@ -176,6 +200,87 @@ impl ProseLayout {
                 self.measured_heights.resize(total_blocks, 0.0);
             }
         }
+    }
+
+    /// Reconcile `measured_heights` directly against the current ProseMirror document's
+    /// top-level block nodes using common-prefix / common-suffix `Arc::ptr_eq` identity.
+    /// Preserves measured heights of every untouched block across arbitrary single-block
+    /// edits, multi-block pastes, replacements, and undo/redo without ever deep-comparing
+    /// large edited tables, while invalidating only the blocks that actually changed.
+    pub fn reconcile_measured_heights_for_doc(
+        &mut self,
+        metrics: LayoutMetricsKey,
+        doc: &crate::rich_editor::model::Node,
+    ) {
+        let total_blocks = doc.child_count();
+        if self.cached_metrics != metrics
+            || self.measured_heights.len() != self.measured_nodes.len()
+            || self.measured_heights.is_empty()
+        {
+            self.cached_metrics = metrics;
+            self.measured_heights.clear();
+            self.measured_heights.resize(total_blocks, 0.0);
+            self.measured_nodes = (0..total_blocks)
+                .map(|i| Some(doc.child(i).clone()))
+                .collect();
+            return;
+        }
+
+        let old_len = self.measured_heights.len();
+        let min_len = old_len.min(total_blocks);
+
+        let mut prefix = 0usize;
+        while prefix < min_len {
+            let same = self.measured_nodes[prefix]
+                .as_ref()
+                .is_some_and(|prev| prev.ptr_eq(doc.child(prefix)));
+            if !same {
+                break;
+            }
+            prefix += 1;
+        }
+
+        let mut suffix = 0usize;
+        let max_suffix = (old_len - prefix).min(total_blocks - prefix);
+        while suffix < max_suffix {
+            let old_idx = old_len - 1 - suffix;
+            let new_idx = total_blocks - 1 - suffix;
+            let same = self.measured_nodes[old_idx]
+                .as_ref()
+                .is_some_and(|prev| prev.ptr_eq(doc.child(new_idx)));
+            if !same {
+                break;
+            }
+            suffix += 1;
+        }
+
+        if prefix + suffix == total_blocks && old_len == total_blocks {
+            return;
+        }
+
+        // Fast path (routine typing / IME preedit where top-level block count is unchanged):
+        // invalidate and refresh only the edited middle slice in place with zero heap allocation.
+        if old_len == total_blocks {
+            let dirty_end = total_blocks - suffix;
+            for i in prefix..dirty_end {
+                self.measured_heights[i] = 0.0;
+                self.measured_nodes[i] = Some(doc.child(i).clone());
+            }
+            return;
+        }
+
+        let mut next_heights = vec![0.0_f32; total_blocks];
+        let mut next_nodes = Vec::with_capacity(total_blocks);
+        next_heights[..prefix].copy_from_slice(&self.measured_heights[..prefix]);
+        if suffix > 0 {
+            next_heights[total_blocks - suffix..]
+                .copy_from_slice(&self.measured_heights[old_len - suffix..]);
+        }
+        for i in 0..total_blocks {
+            next_nodes.push(Some(doc.child(i).clone()));
+        }
+        self.measured_heights = next_heights;
+        self.measured_nodes = next_nodes;
     }
 
     pub fn estimated_y_for_block(&self, block_index: usize) -> Option<f32> {
@@ -195,23 +300,27 @@ impl ProseLayout {
         unit_index: usize,
         block_index: usize,
         bounds: Bounds<Pixels>,
+        outer_margin_y: f32,
     ) {
         self.top_blocks.push((unit_index, bounds));
         let top = f32::from(bounds.top());
         let bottom = f32::from(bounds.bottom());
+        let margin = outer_margin_y.max(0.0);
         if bottom > top && block_index < self.measured_heights.len() {
             if let Some(span) = self
                 .frame_block_spans
                 .iter_mut()
                 .rev()
-                .find(|(b, _, _)| *b == block_index)
+                .find(|(b, _, _, _)| *b == block_index)
             {
                 span.1 = span.1.min(top);
                 span.2 = span.2.max(bottom);
-                self.measured_heights[block_index] = (span.2 - span.1).max(16.0);
+                span.3 += margin;
+                self.measured_heights[block_index] = (span.2 - span.1 + span.3).max(16.0);
             } else {
-                self.frame_block_spans.push((block_index, top, bottom));
-                self.measured_heights[block_index] = (bottom - top).max(16.0);
+                self.frame_block_spans
+                    .push((block_index, top, bottom, margin));
+                self.measured_heights[block_index] = (bottom - top + margin).max(16.0);
             }
         }
     }
@@ -330,6 +439,22 @@ impl ProseLayout {
                 && pt.y >= b.bounds.origin.y - PAD_Y
                 && pt.y <= b.bounds.origin.y + b.bounds.size.height + PAD_Y
         }) || self.table_at(pt).is_some()
+    }
+
+    /// Strict hit test verifying `pt` lands directly over rendered text inside a
+    /// `TextBlockLayout` (excluding empty side margins and whitespace below the
+    /// document), so pointer hover/clicks in blank margins never trigger ghost
+    /// term popovers or drawer links.
+    pub fn point_hits_text(&self, pt: Point<Pixels>) -> bool {
+        self.blocks.iter().any(|b| {
+            b.bounds.contains(&pt)
+                && b.lines.iter().any(|seg| {
+                    pt.y >= seg.origin.y
+                        && pt.y <= seg.origin.y + seg.height
+                        && pt.x >= seg.origin.x
+                        && pt.x <= seg.origin.x + seg.shape.width() + px(4.)
+                })
+        })
     }
 
     /// Map a window-space pointer coordinate to the nearest ProseMirror UTF-16 position.
@@ -455,16 +580,134 @@ impl ProseLayout {
         ))
     }
 
+    /// Whether any laid-out textblock in this frame covers ProseMirror position `pos`.
+    pub fn contains_pos(&self, pos: usize) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| pos >= b.content_start && pos <= b.content_end)
+    }
+
+    /// Full visual line-box rectangle for IME candidate placement at an exact
+    /// laid-out position `pos` (returns `None` when `pos` is not in the current
+    /// frame's laid-out blocks, avoiding stale cross-block fallback jumps).
+    pub fn exact_ime_line_bounds(&self, pos: usize, downstream: bool) -> Option<Bounds<Pixels>> {
+        let block = self
+            .blocks
+            .iter()
+            .find(|b| pos >= b.content_start && pos <= b.content_end)?;
+        let rel_u16 = pos.saturating_sub(block.content_start);
+        let seg = block
+            .lines
+            .iter()
+            .find(|s| rel_u16 >= s.u16_range.start && rel_u16 <= s.u16_range.end)
+            .or_else(|| block.lines.last())?;
+        let seg_text = &block.text[seg.byte_range.clone()];
+        let local_u16 = rel_u16.saturating_sub(seg.u16_range.start);
+        let byte_idx = u16_to_byte(seg_text, local_u16);
+        let local_pt = if seg_text.is_empty() {
+            point(px(0.), px(0.))
+        } else {
+            caret_position_for_index(&seg.shape, byte_idx, block.line_height, downstream)
+        };
+        Some(Bounds::new(
+            point(seg.origin.x + local_pt.x, seg.origin.y + local_pt.y),
+            size(px(1.5), block.line_height),
+        ))
+    }
+
+    /// Full visual line-box rectangle for IME candidate placement at `pos`,
+    /// compensated for any vertical scroll delta that occurred since this
+    /// frame's `TextBlockElement`s were laid out.
+    pub fn exact_ime_line_bounds_at_scroll(
+        &self,
+        pos: usize,
+        downstream: bool,
+        cur_scroll_y: f32,
+    ) -> Option<Bounds<Pixels>> {
+        let mut bounds = self.exact_ime_line_bounds(pos, downstream)?;
+        let scroll_delta = cur_scroll_y - self.layout_scroll_y;
+        if scroll_delta.abs() >= 0.01 {
+            bounds.origin.y -= px(scroll_delta);
+        }
+        Some(bounds)
+    }
+
+    /// Compute the IME candidate anchor for an active preedit range `from..to`
+    /// matching GPUI's `compute_ime_candidate_bounds` (start of the visual line
+    /// containing `to`), with live vertical scroll-delta compensation.
+    ///
+    /// Resolves the target block & shaped segment once (`O(blocks)` instead of
+    /// scanning per preedit character).
+    pub fn exact_preedit_line_anchor(
+        &self,
+        from: usize,
+        to: usize,
+        downstream: bool,
+        cur_scroll_y: f32,
+    ) -> Option<Bounds<Pixels>> {
+        let lo = from.min(to);
+        let block = self
+            .blocks
+            .iter()
+            .find(|b| to >= b.content_start && to <= b.content_end)?;
+        let rel_to = to.saturating_sub(block.content_start);
+        let seg = block
+            .lines
+            .iter()
+            .find(|s| rel_to >= s.u16_range.start && rel_to <= s.u16_range.end)
+            .or_else(|| block.lines.last())?;
+        let seg_text = &block.text[seg.byte_range.clone()];
+        // For non-empty preedit (`to > lo`), evaluate the end position with `downstream = false`
+        // so soft-wrap boundaries anchor on the visual line carrying the last preedit char,
+        // while `lo` uses `downstream = true` (visual line carrying the first preedit char).
+        let end_downstream = if to > lo { false } else { downstream };
+        let caret_local = if seg_text.is_empty() {
+            point(px(0.), px(0.))
+        } else {
+            let to_byte = u16_to_byte(seg_text, rel_to.saturating_sub(seg.u16_range.start));
+            caret_position_for_index(&seg.shape, to_byte, block.line_height, end_downstream)
+        };
+        let seg_doc_start = block.content_start + seg.u16_range.start;
+        let anchor_local = if seg_text.is_empty() {
+            point(px(0.), px(0.))
+        } else if lo < seg_doc_start {
+            // Preedit started in an earlier hard-break segment: anchor at visual line start of `to`.
+            point(px(0.), caret_local.y)
+        } else {
+            let lo_byte = u16_to_byte(seg_text, lo.saturating_sub(seg_doc_start));
+            let lo_local = caret_position_for_index(&seg.shape, lo_byte, block.line_height, true);
+            if (lo_local.y - caret_local.y).abs() <= px(0.1) {
+                lo_local
+            } else {
+                // Preedit wrapped onto a later visual line: anchor at the left edge of `to`'s line.
+                point(px(0.), caret_local.y)
+            }
+        };
+        let mut bounds = Bounds::new(
+            point(seg.origin.x + anchor_local.x, seg.origin.y + anchor_local.y),
+            size(px(1.5), block.line_height),
+        );
+        let scroll_delta = cur_scroll_y - self.layout_scroll_y;
+        if scroll_delta.abs() >= 0.01 {
+            bounds.origin.y -= px(scroll_delta);
+        }
+        Some(bounds)
+    }
+
+    /// Whether this layout snapshot reflects `prose_rev` and covers `pos`.
+    pub fn is_fresh_for_pos(&self, prose_rev: u64, pos: usize) -> bool {
+        self.layout_prose_rev == prose_rev && self.contains_pos(pos)
+    }
+
     /// Screen rectangle for IME candidate window placement (`bounds_for_range`).
     ///
-    /// On macOS (e.g. Squirrel / Rime), AppKit queries `firstRectForCharacterRange:`
-    /// synchronously right after `setMarkedText:`, before GPUI repaints the enlarged
-    /// block. When typing at the end of a line, `pos` can momentarily exceed the
-    /// previous frame's `block.content_end`; clamping to the active block's end
-    /// prevents returning `None` (which causes macOS to drop the candidate bar to
-    /// the bottom-left of the window).
+    /// On macOS (e.g. Squirrel / Rime) and Wayland (`zwp_text_input_v3`), the OS
+    /// queries candidate bounds synchronously right after `setMarkedText`, before
+    /// GPUI repaints the enlarged block. When typing at the end of a line, `pos`
+    /// can momentarily exceed the previous frame's `block.content_end`; clamping
+    /// to the active block's end prevents returning `None`.
     pub fn ime_bounds_for_pos(&self, pos: usize, downstream: bool) -> Option<Bounds<Pixels>> {
-        if let Some(exact) = self.caret_bounds_with_affinity(pos, downstream) {
+        if let Some(exact) = self.exact_ime_line_bounds(pos, downstream) {
             return Some(exact);
         }
         let fallback_block = self
@@ -474,7 +717,7 @@ impl ProseLayout {
             .find(|b| b.content_start <= pos)
             .or_else(|| self.blocks.first())?;
         let clamped = pos.clamp(fallback_block.content_start, fallback_block.content_end);
-        self.caret_bounds_with_affinity(clamped, false)
+        self.exact_ime_line_bounds(clamped, false)
     }
 
     /// Selection highlight rectangles spanning `from..to` (supports cross-block selections).
@@ -516,10 +759,13 @@ impl ProseLayout {
                         false,
                     )
                 };
-                let mut y = a.y;
-                while y <= b.y {
-                    let x = if y == a.y { a.x } else { px(0.) };
-                    let right = if y == b.y {
+                let lh = f32::from(block.line_height).max(1.0);
+                let start_row = (f32::from(a.y) / lh).round().max(0.0) as usize;
+                let end_row = (f32::from(b.y) / lh).round().max(0.0) as usize;
+                for row in start_row..=end_row {
+                    let y = block.line_height * (row as f32);
+                    let x = if row == start_row { a.x } else { px(0.) };
+                    let right = if row == end_row {
                         b.x
                     } else {
                         seg.shape.width().max(px(6.))
@@ -528,7 +774,6 @@ impl ProseLayout {
                         seg.origin + point(x, y),
                         size((right - x).max(px(3.)), block.line_height),
                     ));
-                    y += block.line_height;
                 }
             }
         }

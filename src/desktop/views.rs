@@ -4085,11 +4085,12 @@ impl Render for Workbench {
                 }),
             )
             .sample(window, cx);
+        let has_modal = has_panel || self.ext_host.has_modal_open();
         let quiet_active = self.prefs.auto_quiet_chrome
             && self.typing_quiet
             && !is_preview
             && !self.focus_mode
-            && !has_panel
+            && !has_modal
             && !self.search_open
             && !self.toc_hover
             && !self.toc_narrow_open
@@ -4108,7 +4109,7 @@ impl Render for Workbench {
         };
         div()
             .id("markverse")
-            .key_context(if has_panel {
+            .key_context(if has_modal {
                 "MarkVerseModal"
             } else {
                 "MarkVerse"
@@ -4691,7 +4692,7 @@ impl Render for Workbench {
                                             && has_left_rail
                                             && !self.focus_mode
                                             && !wide_toc_open
-                                            && toc_dock_w <= 1.0,
+                                            && toc_dock_w <= 0.5,
                                         |d| {
                                             let fp = p.floating();
                                             let peek_shift = if cx.reduce_motion() {
@@ -5119,13 +5120,14 @@ impl Render for Workbench {
                     let left_rail_safe_x = if self.focus_mode {
                         0.0
                     } else {
-                        sidebar_w
+                        let docked_left = sidebar_w
                             + toc_dock_w
                             + if toc_peek.should_render() {
-                                toc_inner_w + 18.0
+                                244.0 + 18.0
                             } else {
                                 0.0
-                            }
+                            };
+                        docked_left.max(sidebar_float_w)
                     };
                     crate::desktop::ext::drawer_overlay::render_drawer_overlay(
                         self,

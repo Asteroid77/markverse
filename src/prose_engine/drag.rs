@@ -10,6 +10,7 @@ use serde_json::Value;
 impl ProseEngine {
     /// Move top-level child `child_index` up or down by one slot.
     pub fn move_top_block(&mut self, child_index: usize, up: bool) -> bool {
+        self.commit_inline_reveal();
         let doc = self.state.doc();
         let count = doc.child_count();
         if count < 2 || child_index >= count {
@@ -46,6 +47,7 @@ impl ProseEngine {
     /// Move top-level block `from_index` to land right before slot `drop_before` (`0..=count`).
     /// Used by left-margin `⋮⋮` drag-and-drop block reordering.
     pub fn move_top_block_to(&mut self, from_index: usize, drop_before: usize) -> bool {
+        self.commit_inline_reveal();
         let doc = self.state.doc();
         let count = doc.child_count();
         if count < 2 || from_index >= count || drop_before > count {
@@ -102,6 +104,7 @@ impl ProseEngine {
     /// 4. Drag a list item out into the document (preserving its list kind in a standalone list).
     /// 5. Drop a top-level block between two items of a list (splitting the list cleanly at the drop line).
     pub fn move_drag_unit_to(&mut self, from_unit: usize, drop_before: usize) -> bool {
+        self.commit_inline_reveal();
         let doc = self.state.doc();
         let schema = self.state.schema().clone();
         let mut units = flatten_drag_units(doc);
@@ -197,11 +200,13 @@ impl ProseEngine {
     /// Row `0` (header) stays fixed.
     pub fn move_table_row_to(
         &mut self,
-        table_pos: usize,
+        mut table_pos: usize,
         from_row: usize,
         drop_before: usize,
     ) -> bool {
-        self.cancel_preedit();
+        let mut pos_arr = [table_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        table_pos = pos_arr[0];
         let Some(table) = self.state.doc().node_at(table_pos) else {
             return false;
         };
@@ -269,11 +274,13 @@ impl ProseEngine {
     /// Header, body cells, and per-cell alignment attributes move together.
     pub fn move_table_column_to(
         &mut self,
-        table_pos: usize,
+        mut table_pos: usize,
         from_col: usize,
         drop_before: usize,
     ) -> bool {
-        self.cancel_preedit();
+        let mut pos_arr = [table_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        table_pos = pos_arr[0];
         let Some(table) = self.state.doc().node_at(table_pos) else {
             return false;
         };

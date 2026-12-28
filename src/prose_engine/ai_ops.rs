@@ -257,6 +257,7 @@ impl ProseEngine {
         md: &str,
     ) -> Option<usize> {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let lo_b = start_block.min(end_block);
         let hi_b = start_block.max(end_block);
         let (from, _) = self.top_block_bounds(lo_b)?;
@@ -283,6 +284,7 @@ impl ProseEngine {
     /// in ONE isolated undoable transaction.
     pub fn insert_markdown_after_block(&mut self, block_index: usize, md: &str) -> Option<usize> {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let (_, after) = self.top_block_bounds(block_index)?;
         let parsed = self.parse_markdown_preview(md)?;
         self.close_history();
@@ -359,6 +361,7 @@ impl ProseEngine {
         md: &str,
     ) -> Option<usize> {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let (item_from, item_to) = self.list_item_bounds(block_index, item_index)?;
         let parsed = self.parse_markdown_preview(md)?;
         // If the AI wrapped its response in a single-item list (e.g. `- ...`), unwrap the
@@ -397,9 +400,13 @@ impl ProseEngine {
     /// [`Self::replace_top_block_range_with_markdown`] so replacing a heading +
     /// paragraphs never leaves an empty ghost heading behind.
     pub fn replace_range_with_markdown(&mut self, from: usize, to: usize, md: &str) -> bool {
-        self.cancel_preedit();
+        let mut bounds = [from, to];
+        self.commit_inline_reveal_mapping(&mut bounds);
         let doc_size = self.state.doc().content().size();
-        let (lo, hi) = (from.min(to).min(doc_size), from.max(to).min(doc_size));
+        let (lo, hi) = (
+            bounds[0].min(bounds[1]).min(doc_size),
+            bounds[0].max(bounds[1]).min(doc_size),
+        );
         if let (Some(lo_b), Some(hi_b)) = (self.top_block_index_at(lo), self.top_block_index_at(hi))
         {
             let doc = self.state.doc();
@@ -508,11 +515,20 @@ impl ProseEngine {
             return None;
         }
         self.cancel_preedit();
+        let mut mapped_fallback = fallback_selection;
+        if let Some((ref mut f, ref mut t)) = mapped_fallback {
+            let mut bounds = [*f, *t];
+            self.commit_inline_reveal_mapping(&mut bounds);
+            *f = bounds[0];
+            *t = bounds[1];
+        } else {
+            self.commit_inline_reveal();
+        }
         // Single inline-span replacement uses the inline range helper directly.
         if ops.len() == 1
             && let EditOp::ReplaceSpan { markdown } = &ops[0]
         {
-            if let Some((from, to)) = fallback_selection {
+            if let Some((from, to)) = mapped_fallback {
                 if self.replace_range_with_markdown(from, to, markdown) {
                     return self.top_block_index_at(from).or(Some(0));
                 }
@@ -628,7 +644,7 @@ impl ProseEngine {
                 }
                 EditOp::ReplaceSpan { markdown } => {
                     // Fallback if a span op was mixed with block ops.
-                    if let Some((from, to)) = fallback_selection
+                    if let Some((from, to)) = mapped_fallback
                         && let Some(lo_b) = self.top_block_index_at(from)
                         && let Some(hi_b) = self.top_block_index_at(to)
                         && let (Some((bf, _)), Some((_, bt))) =
@@ -745,11 +761,12 @@ impl ProseEngine {
         if text.is_empty() {
             return false;
         }
-        self.cancel_preedit();
+        let mut pos_arr = [caret_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
         let doc_size = self.state.doc().content().size();
-        let pos = caret_pos.min(doc_size);
+        let pos = pos_arr[0].min(doc_size);
         self.close_history();
-        let _ = self.set_text_selection(pos, pos);
+        let _ = self.set_text_selection_no_reveal(pos, pos);
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);
         let _ = tr.insert_text(text, Some(pos), Some(pos));

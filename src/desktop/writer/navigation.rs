@@ -94,13 +94,8 @@ impl Writer {
                 let prev_rev = self.prose.committed_revision();
                 self.prose
                     .set_text_selection(if extend { anchor } else { target }, target);
+                self.finish_prose_navigation(prev_rev, window, cx);
                 self.preferred_x = Some(x);
-                if self.prose.committed_revision() != prev_rev {
-                    self.after_prose_edit(window, cx);
-                } else {
-                    self.prose_overlay_dirty = true;
-                    self.changed(window, cx);
-                }
                 return;
             }
             self.changed(window, cx);
@@ -252,22 +247,25 @@ impl Writer {
             if !direct_hit && event.click_count >= 2 {
                 // Double/triple-clicking in empty whitespace outside any text block
                 // must never snap to a distant paragraph above/below and select its words.
+                let prev_rev = self.prose.committed_revision();
                 if !self.prose.selection().empty() {
                     let head = self.prose.selection().head();
-                    self.prose.set_text_selection(head, head);
+                    self.prose.set_text_selection_no_reveal(head, head);
+                } else {
+                    self.prose.commit_inline_reveal();
                 }
                 if self.prose.in_table() {
                     self.caret_placed = false;
                 }
                 self.dragging = false;
                 self.drag_anchor = None;
-                self.prose_overlay_dirty = true;
-                self.changed(window, cx);
+                self.finish_prose_navigation(prev_rev, window, cx);
                 return;
             }
             if !direct_hit && !event.modifiers.shift && !self.prose.selection().empty() {
                 // Clicking empty whitespace outside any text block cleanly cancels
                 // the current selection and dismisses the floating bubble menu.
+                let prev_rev = self.prose.committed_revision();
                 let head = self.prose.selection().head();
                 self.prose.set_text_selection(head, head);
                 if self.prose.in_table() {
@@ -275,8 +273,15 @@ impl Writer {
                 }
                 self.dragging = false;
                 self.drag_anchor = None;
-                self.prose_overlay_dirty = true;
-                self.changed(window, cx);
+                self.finish_prose_navigation(prev_rev, window, cx);
+                return;
+            }
+            if !direct_hit && !event.modifiers.shift && self.prose.has_inline_reveal() {
+                let prev_rev = self.prose.committed_revision();
+                self.prose.commit_inline_reveal();
+                self.dragging = false;
+                self.drag_anchor = None;
+                self.finish_prose_navigation(prev_rev, window, cx);
                 return;
             }
             if let Some((pos, _)) = hit
@@ -298,66 +303,89 @@ impl Writer {
                 self.caret_placed = true;
                 self.caret_downstream = downstream;
                 if event.click_count == 2 {
+                    let prev_rev = self.prose.committed_revision();
                     self.prose.select_word_at(pos);
+                    if self.prose.committed_revision() != prev_rev {
+                        self.after_prose_edit(window, cx);
+                        return;
+                    }
                 } else if event.click_count >= 3 {
+                    let prev_rev = self.prose.committed_revision();
                     self.prose.select_block_at(pos);
+                    if self.prose.committed_revision() != prev_rev {
+                        self.after_prose_edit(window, cx);
+                        return;
+                    }
                 } else {
                     let anchor = if event.modifiers.shift {
                         self.prose.selection_anchor_pos()
                     } else {
                         pos
                     };
-                    if self.dragging {
-                        self.drag_anchor = Some(anchor);
-                    }
+                    // Detect direct-trigger clicks (extension links or Ctrl/Cmd/read-only link
+                    // navigation) BEFORE calling `set_text_selection` so single-clicking opens
+                    // them immediately instead of expanding inline source (keyboard navigation
+                    // still expands source as designed). Only probe when the pointer lands
+                    // directly on text (never in empty side/bottom margins).
+                    let is_direct_click = !event.modifiers.shift;
+                    let hits_text = self.prose_layout.borrow().point_hits_text(event.position);
+                    let had_reveal = self.prose.has_inline_reveal();
+                    let mut ext_click = (is_direct_click && hits_text)
+                        .then(|| {
+                            crate::desktop::ext::host::ExtDirectClick::probe(
+                                &self.prose,
+                                pos,
+                                &self.ext_glossary,
+                                self.ext_auto_highlight_glossary,
+                            )
+                        })
+                        .flatten();
+                    let nav_link_click = is_direct_click
+                        && hits_text
+                        && (self.read_only || event.modifiers.control || event.modifiers.platform);
+                    let suppress_reveal = ext_click.is_some() || nav_link_click;
+
                     let prev_rev = self.prose.committed_revision();
-                    self.prose.set_text_selection(anchor, pos);
-                    if self.prose.committed_revision() != prev_rev {
-                        if self.dragging {
-                            self.drag_anchor = Some(self.prose.selection().anchor());
-                        }
-                        self.after_prose_edit(window, cx);
-                        return;
+                    if suppress_reveal {
+                        self.prose.set_text_selection_no_reveal(anchor, pos);
+                    } else {
+                        self.prose.set_text_selection(anchor, pos);
                     }
-                    if let Some((_, _, label, href)) = self.prose.link_info_at(pos)
-                        && let Some(drawer_id) =
-                            markverse_ext_knowledge::drawer_store::parse_drawer_href(&href)
-                    {
-                        self.dragging = false;
-                        self.drag_anchor = None;
-                        self.prose_overlay_dirty = true;
-                        cx.emit(Changed::OpenDrawerLink {
-                            id: drawer_id,
-                            title: label,
-                        });
-                        self.changed(window, cx);
-                        return;
+                    if self.dragging {
+                        self.drag_anchor = Some(self.prose.selection().anchor());
                     }
-                    if let Some((resolved, prose_range)) =
-                        crate::desktop::ext::host::resolve_term_at_pos(
+                    let active_pos = self.prose.selection().head();
+                    // If an earlier inline reveal in this paragraph just collapsed, re-probe at
+                    // the post-collapse caret so term `prose_range` stays aligned with the doc.
+                    if had_reveal && ext_click.is_some() {
+                        ext_click = crate::desktop::ext::host::ExtDirectClick::probe(
                             &self.prose,
-                            pos,
+                            active_pos,
                             &self.ext_glossary,
                             self.ext_auto_highlight_glossary,
-                        )
-                    {
+                        );
+                    }
+                    let rev_changed = self.prose.committed_revision() != prev_rev;
+                    if let Some(hit) = ext_click {
                         self.dragging = false;
                         self.drag_anchor = None;
                         self.prose_overlay_dirty = true;
-                        cx.emit(Changed::ClickTerm(crate::desktop::ext::TermHit {
-                            resolved,
-                            prose_range,
-                            anchor: event.position,
-                        }));
-                        self.changed(window, cx);
+                        // Settle caret/reveal (`Changed::Text`) BEFORE emitting `ClickTerm` /
+                        // `OpenDrawerLink` so the subscriber's `Changed::Text` handler does not
+                        // immediately destroy the newly pinned term popover or wipe a drawer notice.
+                        if rev_changed {
+                            self.after_prose_edit(window, cx);
+                        } else {
+                            self.changed(window, cx);
+                        }
+                        cx.emit(hit.into_changed(event.position));
                         return;
                     }
-                    if self.read_only || event.modifiers.control || event.modifiers.platform {
+                    if hits_text
+                        && (self.read_only || event.modifiers.control || event.modifiers.platform)
+                    {
                         let open_target = if let Some(href) = self.prose.active_link_href() {
-                            if markverse_ext_knowledge::glossary::parse_term_href(&href).is_some()
-                                || markverse_ext_knowledge::drawer_store::parse_drawer_href(&href)
-                                    .is_some()
-                            {
+                            if crate::desktop::ext::host::ExtDirectClick::is_ext_href(&href) {
                                 None
                             } else if href.starts_with("https://") || href.starts_with("http://") {
                                 cx.open_url(&href);
@@ -369,10 +397,12 @@ impl Writer {
                             } else {
                                 None
                             }
-                        } else if let Some(wiki_target) = self.prose.wikilink_at(pos) {
+                        } else if let Some(wiki_target) = self.prose.wikilink_at(active_pos) {
                             Some(wiki_target)
                         } else {
-                            self.prose.footnote_at(pos).map(|fn_id| format!("^{fn_id}"))
+                            self.prose
+                                .footnote_at(active_pos)
+                                .map(|fn_id| format!("^{fn_id}"))
                         };
                         if let Some(target) = open_target {
                             // Stop drag tracking so slight pointer jitter before mouse-up cannot
@@ -380,9 +410,16 @@ impl Writer {
                             self.dragging = false;
                             self.drag_anchor = None;
                             self.prose_overlay_dirty = true;
+                            if rev_changed {
+                                self.after_prose_edit(window, cx);
+                            }
                             cx.emit(Changed::OpenTarget(target));
                             return;
                         }
+                    }
+                    if rev_changed {
+                        self.after_prose_edit(window, cx);
+                        return;
                     }
                 }
             }
@@ -510,6 +547,30 @@ impl Writer {
                 return;
             }
             if self.uses_prose_canvas() {
+                // Edge auto-scroll during multi-screen drag selection so dragging past the
+                // top or bottom of the viewport smoothly extends selection across paragraphs.
+                let viewport = self.scroll.bounds();
+                if f32::from(viewport.size.height) > 80.0 {
+                    let edge_zone = 28.0_f32;
+                    let top_dist = f32::from(viewport.top() + px(edge_zone) - event.position.y);
+                    let bot_dist =
+                        f32::from(event.position.y - (viewport.bottom() - px(edge_zone)));
+                    let delta = if top_dist > 0.0 {
+                        -(top_dist * 0.65).clamp(12.0, 56.0)
+                    } else if bot_dist > 0.0 {
+                        (bot_dist * 0.65).clamp(12.0, 56.0)
+                    } else {
+                        0.0
+                    };
+                    if delta.abs() > 0.1 {
+                        let cur_y = f32::from(-self.scroll.offset().y).max(0.0);
+                        let max_y = f32::from(self.scroll.max_offset().y).abs();
+                        let next_y = (cur_y + delta).clamp(0.0, max_y);
+                        if (next_y - cur_y).abs() > 0.5 {
+                            self.scroll.set_offset(point(px(0.), px(-next_y)));
+                        }
+                    }
+                }
                 let hit = self
                     .prose_layout
                     .borrow()
@@ -578,17 +639,21 @@ impl Writer {
             self.ext_last_term_probe_at = Some(std::time::Instant::now());
             let viewport = self.scroll.bounds();
             let hit_term = if viewport.contains(&event.position) {
-                self.prose_layout
-                    .borrow()
-                    .pos_at_with_affinity(event.position)
-                    .and_then(|(pos, _)| {
-                        crate::desktop::ext::host::resolve_term_at_pos(
-                            &self.prose,
-                            pos,
-                            &self.ext_glossary,
-                            self.ext_auto_highlight_glossary,
-                        )
-                    })
+                let layout = self.prose_layout.borrow();
+                if layout.point_hits_text(event.position) {
+                    layout
+                        .pos_at_with_affinity(event.position)
+                        .and_then(|(pos, _)| {
+                            crate::desktop::ext::host::resolve_term_at_pos(
+                                &self.prose,
+                                pos,
+                                &self.ext_glossary,
+                                self.ext_auto_highlight_glossary,
+                            )
+                        })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -760,8 +825,11 @@ impl Writer {
             self.focus(window, cx);
             return;
         }
-        self.dragging = false;
+        let was_dragging = std::mem::take(&mut self.dragging);
         self.drag_anchor = None;
+        if was_dragging {
+            self.ime_coords_dirty = true;
+        }
         if self.is_prose_mode() && !self.prose.selection().empty() {
             self.prose_overlay_dirty = true;
         }

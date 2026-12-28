@@ -26,6 +26,15 @@ impl ProseEngine {
         } else {
             text.to_owned()
         };
+        if self.has_inline_reveal() {
+            if !normalized.contains('\n')
+                && self.selection_inside_inline_reveal()
+                && !self.should_commit_reveal_before_insert(&normalized)
+            {
+                return self.reveal_insert_text(&normalized);
+            }
+            self.commit_inline_reveal();
+        }
         let sel_empty = self.state.selection().empty();
         let sel_head = self.state.selection().head();
         let trimmed = normalized.trim();
@@ -220,6 +229,9 @@ impl ProseEngine {
 
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);
+        if sel_empty {
+            self.strip_ended_revealable_marks_at_boundary(sel_head, &mut tr);
+        }
         tr.insert_text(&normalized, None, None);
         self.apply(tr)
     }
@@ -272,6 +284,15 @@ impl ProseEngine {
         } else {
             text.to_owned()
         };
+        if self.has_inline_reveal() {
+            if !normalized.contains('\n')
+                && self.selection_inside_inline_reveal()
+                && !self.should_commit_reveal_before_insert(&normalized)
+            {
+                return self.reveal_insert_text(&normalized);
+            }
+            self.commit_inline_reveal();
+        }
         if self.is_cross_cell_text_selection() {
             return self.delete_cross_cell_text_selection(Some(&normalized));
         }
@@ -302,6 +323,10 @@ impl ProseEngine {
                 tr.replace_selection(slice);
                 return self.apply(tr);
             }
+        }
+        if self.state.selection().empty() {
+            let from = self.state.selection().from();
+            self.strip_ended_revealable_marks_at_boundary(from, &mut tr);
         }
         tr.insert_text(&normalized, None, None);
         self.apply(tr)

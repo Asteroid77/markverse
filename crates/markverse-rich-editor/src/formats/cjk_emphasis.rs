@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, ops::Range};
 
-use super::markdown::{find_closing_math_delim, is_valid_inline_math_body};
+use super::markdown::is_valid_inline_math_body;
 
 /// Candidate non-ASCII Unicode punctuation characters (`Po`/`Pd`, present in both
 /// `markdown-rs` and `pulldown-cmark` CommonMark punctuation tables, virtually never
@@ -83,7 +83,8 @@ fn is_cjk_ideograph_or_kana(c: char) -> bool {
 fn is_cjk_punctuation(c: char) -> bool {
     matches!(
         c as u32,
-        0x3001..=0x303F // CJK Symbols and Punctuation (excluding U+3000 space)
+        0x2018..=0x201D // Curly quotes (‘’“”) widely used in Chinese prose
+            | 0x3001..=0x303F // CJK Symbols and Punctuation (excluding U+3000 space)
             | 0xFE10..=0xFE1F // Vertical Forms
             | 0xFE30..=0xFE6F // CJK Compatibility Forms & Small Form Variants
             | 0xFF01..=0xFF0F // Fullwidth punctuation
@@ -248,7 +249,11 @@ fn find_link_destination_end(input: &str, open_idx: usize) -> Option<usize> {
         }
         match b {
             b'<' => in_angle = true,
-            b'"' | b'\'' => quote = Some(b),
+            b'"' | b'\''
+                if depth == 1 && i > open_idx + 1 && bytes[i - 1].is_ascii_whitespace() =>
+            {
+                quote = Some(b);
+            }
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -263,8 +268,177 @@ fn find_link_destination_end(input: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+/// Bounded closing `$` / `$$` search that stops at the first blank line (`\n\n` / `\r\n\r\n`)
+/// so currency-heavy documents (`$10`, `$20`, ...) stay linear instead of scanning O(N²) to EOF.
+fn find_closing_math_in_paragraph(
+    input: &str,
+    search_from: usize,
+    is_double: bool,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut j = search_from;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            let next = j + 1;
+            if bytes.get(next) == Some(&b'\n')
+                || (bytes.get(next) == Some(&b'\r') && bytes.get(next + 1) == Some(&b'\n'))
+            {
+                return None;
+            }
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'$' {
+            let run_start = j;
+            while j < bytes.len() && bytes[j] == b'$' {
+                j += 1;
+            }
+            let run_len = j - run_start;
+            if (is_double && run_len == 2) || (!is_double && run_len == 1) {
+                return Some(run_start - search_from);
+            }
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Detect a CommonMark §4.7 link reference definition line (`[label]: destination ["title"]`).
+fn is_reference_link_def(line_body: &str) -> bool {
+    let bytes = line_body.as_bytes();
+    let indent = bytes.iter().take(4).take_while(|&&b| b == b' ').count();
+    if indent > 3 || bytes.get(indent) != Some(&b'[') {
+        return false;
+    }
+    let mut i = indent + 1;
+    let mut has_non_ws = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                has_non_ws = true;
+                i += 2;
+            }
+            b'[' => return false,
+            b']' => break,
+            b => {
+                if !b.is_ascii_whitespace() {
+                    has_non_ws = true;
+                }
+                i += 1;
+            }
+        }
+    }
+    if !has_non_ws || bytes.get(i) != Some(&b']') || bytes.get(i + 1) != Some(&b':') {
+        return false;
+    }
+    let mut rest = line_body[i + 2..].trim_start();
+    if rest.is_empty() {
+        return false;
+    }
+    // Parse single link destination (`<...>` or non-whitespace token).
+    if let Some(after_lt) = rest.strip_prefix('<') {
+        let Some(gt) = after_lt.find('>') else {
+            return false;
+        };
+        rest = &after_lt[gt + 1..];
+    } else {
+        let dest_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest = &rest[dest_end..];
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    // Optional title must be delimited by `"..."`, `'...'`, or `(...)` with nothing after.
+    (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
+        || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
+        || (rest.starts_with('(') && rest.ends_with(')') && rest.len() >= 2)
+}
+
+/// Validate CommonMark §6.6 HTML open-tag grammar for `inner` (strictly inside `<...>`),
+/// rejecting prose comparisons like `a<b 时把**「股票」**分成 c>d`.
+fn is_valid_html_open_tag(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+        if bytes[i] == b'/' {
+            return i + 1 == bytes.len();
+        }
+        // Attributes must be separated from tag name / previous attribute by whitespace.
+        if i == ws_start {
+            return false;
+        }
+        // Attribute name: `[A-Za-z_:][A-Za-z0-9_.:-]*`
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b':') {
+            return false;
+        }
+        i += 1;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b':' | b'-'))
+        {
+            i += 1;
+        }
+        let after_name = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return false;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return false;
+                }
+                i += 1;
+            } else {
+                let val_start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+                {
+                    if !bytes[i].is_ascii() {
+                        return false;
+                    }
+                    i += 1;
+                }
+                if i == val_start {
+                    return false;
+                }
+            }
+        } else {
+            i = after_name;
+        }
+    }
+    true
+}
+
 /// Scan an HTML comment, HTML tag, or autolink starting at `<` (byte `start`), returning
-/// the byte index immediately after `>`. Returns `None` for plain comparison operators like `< 5%`.
+/// the byte index immediately after `>`. Returns `None` for plain comparison operators like `< 5%`
+/// or `a<b ... c>d`.
 fn find_html_or_autolink_end(input: &str, start: usize) -> Option<usize> {
     let rest = input.get(start..)?;
     if let Some(after_comment) = rest.strip_prefix("<!--") {
@@ -272,28 +446,74 @@ fn find_html_or_autolink_end(input: &str, start: usize) -> Option<usize> {
         return Some(start + 4 + rel + 3);
     }
     let next = rest.as_bytes().get(1).copied()?;
-    let looks_tag = next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?');
-    if !looks_tag {
-        return None;
-    }
     let line_end = rest.find('\n').unwrap_or(rest.len());
     let line_slice = &rest[..line_end];
-    let gt = line_slice.find('>')?;
-    // For `<x` starting with an ASCII letter, require tag-name syntax or autolink (`:` / `@`)
-    // so `<a` in prose math isn't misclassified if it has no valid tag structure.
-    if next.is_ascii_alphabetic() {
-        let inner = &line_slice[1..gt];
-        let is_autolink = (inner.contains("://") || inner.contains('@'))
-            && !inner.chars().any(char::is_whitespace);
-        let is_tag = inner
-            .chars()
-            .take_while(|c| !c.is_whitespace() && *c != '/')
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':');
-        if !is_autolink && !is_tag {
+    if next == b'?' {
+        let rel = line_slice.get(2..)?.find("?>")?;
+        return Some(start + 2 + rel + 2);
+    }
+    if next == b'!' {
+        let third = rest.as_bytes().get(2).copied()?;
+        if !third.is_ascii_uppercase() && third != b'[' {
             return None;
         }
+        let gt = line_slice.find('>')?;
+        return Some(start + gt + 1);
     }
-    Some(start + gt + 1)
+    if next == b'/' {
+        let gt = line_slice.find('>')?;
+        let tag = line_slice[2..gt].trim_end();
+        let valid_close = tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        return valid_close.then_some(start + gt + 1);
+    }
+    if !next.is_ascii_alphabetic() {
+        return None;
+    }
+    // Scan `>` respecting single/double quoted attribute values on the same line.
+    let bytes = line_slice.as_bytes();
+    let mut i = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut gt = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            gt = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let gt = gt?;
+    let inner = &line_slice[1..gt];
+    let is_autolink =
+        (inner.contains("://") || inner.contains('@')) && !inner.chars().any(char::is_whitespace);
+    if is_autolink || is_valid_html_open_tag(inner) {
+        Some(start + gt + 1)
+    } else {
+        None
+    }
+}
+
+/// Scan a bare GFM autolink (`http://...` or `https://...`) starting at `start`.
+fn find_bare_autolink_end(input: &str, start: usize) -> Option<usize> {
+    let rest = input.get(start..)?;
+    if !rest.starts_with("https://") && !rest.starts_with("http://") {
+        return None;
+    }
+    let mut end = start;
+    for (rel, ch) in rest.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | ')' | ']') {
+            break;
+        }
+        end = start + rel + ch.len_utf8();
+    }
+    (end > start).then_some(end)
 }
 
 /// Preprocess Markdown so CommonMark emphasis (`*`, `**`, `***`) and GFM strikethrough (`~~`)
@@ -345,6 +565,10 @@ pub fn preprocess_cjk_emphasis(input: &str) -> Option<CjkEmphasisPreprocess> {
                 i = line_end;
                 continue;
             }
+            if is_reference_link_def(line_body) {
+                i = line_end;
+                continue;
+            }
             at_line_start = false;
         }
 
@@ -373,25 +597,36 @@ pub fn preprocess_cjk_emphasis(input: &str) -> Option<CjkEmphasisPreprocess> {
             continue;
         }
 
-        // Inline math span (`$...$` / `$$...$$`): skip verbatim when valid.
+        // Inline math span (`$...$` / `$$...$$`): skip verbatim when valid (bounded to current
+        // paragraph so currency-heavy docs never scan O(N²) to EOF; skip `$$$` runs).
         if b == b'$' {
-            let is_double = bytes.get(i + 1) == Some(&b'$');
-            let dlen = if is_double { 2 } else { 1 };
-            let body_start = i + dlen;
-            if let Some(close_rel) = find_closing_math_delim(input, body_start, is_double) {
+            let run_len = bytes[i..].iter().take_while(|&&c| c == b'$').count();
+            if run_len >= 3 {
+                i += run_len;
+                continue;
+            }
+            let is_double = run_len == 2;
+            let body_start = i + run_len;
+            if let Some(close_rel) = find_closing_math_in_paragraph(input, body_start, is_double) {
                 let close_start = body_start + close_rel;
                 let body = &input[body_start..close_start];
-                let close_end = close_start + dlen;
+                let close_end = close_start + run_len;
                 let next_char = input.get(close_end..).and_then(|s| s.chars().next());
-                if !body.contains("\n\n")
-                    && !body.contains("\r\n\r\n")
-                    && is_valid_inline_math_body(body, is_double, next_char)
-                {
+                if is_valid_inline_math_body(body, is_double, next_char) {
                     i = close_end;
                     continue;
                 }
             }
-            i += dlen;
+            i += run_len;
+            continue;
+        }
+
+        // Bare GFM autolink (`http://...` / `https://...`): skip URL verbatim.
+        if b == b'h'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && let Some(url_end) = find_bare_autolink_end(input, i)
+        {
+            i = url_end;
             continue;
         }
 
@@ -413,11 +648,12 @@ pub fn preprocess_cjk_emphasis(input: &str) -> Option<CjkEmphasisPreprocess> {
             continue;
         }
 
-        // Attention delimiter run (`*+` or `~~`): check CJK ↔ punctuation flanking boundaries.
+        // Attention delimiter run (`*+` or `~~` — never single `~` numeric ranges like `10~20`):
+        // check CJK ↔ punctuation flanking boundaries.
         if b == b'*' || b == b'~' {
             let run_len = bytes[i..].iter().take_while(|&&c| c == b).count();
             let run_end = i + run_len;
-            if b == b'*' || run_len <= 2 {
+            if b == b'*' || run_len == 2 {
                 let before = input[..i]
                     .chars()
                     .next_back()
@@ -524,5 +760,76 @@ mod tests {
         assert!(doc_u.text_content().contains("Keep\u{2E31}dot"));
         assert!(doc_u.text_content().contains("把**「code」**分"));
         assert!(doc_u.text_content().contains("把**「fence」**分"));
+    }
+
+    #[test]
+    fn single_tilde_ranges_curly_quotes_html_comparisons_and_urls_behave_accurately() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+
+        // 1. Single `~` numeric ranges must NEVER receive virtual flanking sentinels or become strikethrough.
+        let range_line = "增速区间「10」~20，另一组「30」~40 保持原样";
+        assert!(
+            preprocess_cjk_emphasis(range_line).is_none(),
+            "single `~` numeric ranges should not trigger CJK emphasis preprocessing"
+        );
+        // Double `~~` CJK strikethrough still works.
+        let strike_line = "原口径~~「旧指标」~~作废";
+        let (doc_s, _) = f.parse_blocks(&schema, strike_line).unwrap();
+        assert!(!doc_s.text_content().contains("~~"));
+
+        // 2. Chinese curly quotes `“”` and `‘’` adjacent to ASCII + CJK bold work cleanly.
+        let curly = "PE**“市盈率”**15x 与 AI**‘算力’**概念";
+        let (doc_c, _) = f.parse_blocks(&schema, curly).unwrap();
+        assert!(
+            !doc_c.text_content().contains("**"),
+            "curly quotes leaked stars: {}",
+            doc_c.text_content()
+        );
+
+        // 3. Prose comparison `a<b ... c>d` must NOT swallow CJK bold between `<` and `>`.
+        let cmp_line = "假设 a<b 时把**「股票」**分成 c>d 两类";
+        let (doc_cmp, _) = f.parse_blocks(&schema, cmp_line).unwrap();
+        assert!(
+            !doc_cmp.text_content().contains("**"),
+            "comparison `<b ... c>` swallowed bold: {}",
+            doc_cmp.text_content()
+        );
+
+        // 4. Apostrophe inside a link destination URL must NOT break destination scanning.
+        let url_quote =
+            "[O'Reilly](https://example.com/O'Reilly/a*「b」*c) 后面把**「重点」**写清楚";
+        let prep_q = preprocess_cjk_emphasis(url_quote).unwrap();
+        assert!(
+            prep_q
+                .text
+                .contains("https://example.com/O'Reilly/a*「b」*c)"),
+            "apostrophe URL should stay untouched: {}",
+            prep_q.text
+        );
+        let (doc_q, _) = f.parse_blocks(&schema, url_quote).unwrap();
+        assert!(!doc_q.text_content().contains("**"));
+
+        // 5. Reference link definitions and bare http(s) URLs stay untouched.
+        let ref_and_bare = "[ref]: https://example.com/a*「b」*c\n\n见 https://example.com/x*「y」*z 然后把**「结论」**加粗";
+        let prep_rb = preprocess_cjk_emphasis(ref_and_bare).unwrap();
+        assert!(
+            prep_rb
+                .text
+                .contains("[ref]: https://example.com/a*「b」*c")
+        );
+        assert!(prep_rb.text.contains("https://example.com/x*「y」*z"));
+        let (doc_rb, _) = f.parse_blocks(&schema, ref_and_bare).unwrap();
+        assert!(!doc_rb.text_content().contains("**"));
+
+        // 6. Currency-heavy paragraphs with unmatched `$` and `$$$` stay linear and accurate.
+        let mut currency_doc = String::new();
+        for k in 0..200 {
+            currency_doc.push_str(&format!(
+                "第{k}段价格 $100M 和 $$$ 标记，把**「重点」**标出\n\n"
+            ));
+        }
+        let prep_cur = preprocess_cjk_emphasis(&currency_doc).unwrap();
+        assert_eq!(prep_cur.inserted.len(), 400);
     }
 }

@@ -156,6 +156,7 @@ pub(in crate::desktop) fn render_left_body_and_drawer_sections(
                                             s.ext_request_delete_drawer(
                                                 del_id.clone(),
                                                 del_title.clone(),
+                                                false,
                                                 w,
                                                 c,
                                             );

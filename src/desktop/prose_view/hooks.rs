@@ -41,6 +41,7 @@ impl RenderOnce for CodeHorizontalScroll {
 pub(super) struct BlockBoundsProbe {
     pub(super) index: usize,
     pub(super) block_index: usize,
+    pub(super) outer_margin_y: f32,
     pub(super) layout: Rc<RefCell<ProseLayout>>,
 }
 
@@ -80,9 +81,12 @@ impl Element for BlockBoundsProbe {
         _: &mut Window,
         _: &mut App,
     ) {
-        self.layout
-            .borrow_mut()
-            .push_top_block(self.index, self.block_index, bounds);
+        self.layout.borrow_mut().push_top_block(
+            self.index,
+            self.block_index,
+            bounds,
+            self.outer_margin_y,
+        );
     }
 
     fn paint(
@@ -321,9 +325,15 @@ impl Element for ProseRootHook {
         _: Bounds<Pixels>,
         _: &mut (),
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
-        self.layout.borrow_mut().clear();
+        let writer = self.writer.read(cx);
+        let prose_rev = writer.prose.revision();
+        let scroll_y = f32::from(-writer.scroll.offset().y);
+        let mut layout = self.layout.borrow_mut();
+        layout.clear();
+        layout.layout_prose_rev = prose_rev;
+        layout.layout_scroll_y = scroll_y;
     }
 
     fn paint(
@@ -388,16 +398,27 @@ impl Element for ProseTailHook {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) {
-        let layout_count = self.layout.borrow().blocks.len();
+        let (layout_count, is_virtualized, last_virtual_scroll_y, layout_scroll_y) = {
+            let layout = self.layout.borrow();
+            (
+                layout.blocks.len(),
+                layout.is_virtualized(),
+                layout.last_virtual_scroll_y,
+                layout.layout_scroll_y,
+            )
+        };
         self.writer.update(cx, |writer, cx| {
             let need_overlay_refresh = writer.prose_overlay_dirty;
             writer.prose_overlay_dirty = false;
+            let mut need_virtual_refresh = false;
+            let mut scrolled_for_reveal = false;
             if writer.reveal {
                 let head = writer.prose.selection().head();
                 if let Some(caret) = self.layout.borrow().caret_bounds(head) {
+                    writer.virtual_reveal_retried = false;
                     let viewport = writer.scroll.bounds();
                     let current_offset = writer.scroll.offset();
                     let max_y = f32::from(writer.scroll.max_offset().y).abs();
@@ -411,24 +432,117 @@ impl Element for ProseTailHook {
                         let target_y = (caret_content_y - view_h * 0.42).clamp(0.0, max_y);
                         writer.start_smooth_scroll(target_y, cx);
                     } else if view_h > 40.0 {
-                        let margin_top = 36.0_f32;
-                        let margin_bottom = (view_h * 0.22).clamp(48.0, 120.0);
+                        let (margin_top, margin_bottom) =
+                            crate::desktop::writer::reveal_scroll_margins(view_h);
                         let cur_scroll = f32::from(-current_offset.y).max(0.0);
                         let caret_h = f32::from(caret.size.height);
+                        let mut next_scroll = None;
                         if caret_content_y < cur_scroll + margin_top {
-                            let target_y = (caret_content_y - margin_top).clamp(0.0, max_y);
-                            writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                            next_scroll = Some((caret_content_y - margin_top).clamp(0.0, max_y));
                         } else if caret_content_y + caret_h > cur_scroll + view_h - margin_bottom {
-                            let target_y = (caret_content_y + caret_h - view_h + margin_bottom)
-                                .clamp(0.0, max_y);
+                            next_scroll = Some(
+                                (caret_content_y + caret_h - view_h + margin_bottom)
+                                    .clamp(0.0, max_y),
+                            );
+                        }
+                        if let Some(target_y) = next_scroll {
                             writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                            if (target_y - cur_scroll).abs() >= 0.5 {
+                                scrolled_for_reveal = true;
+                            }
+                            if is_virtualized && (target_y - cur_scroll).abs() >= 1.0 {
+                                need_virtual_refresh = true;
+                            }
                         }
                     }
+                    writer.jump_to_top = false;
+                    writer.reveal = false;
+                } else if is_virtualized && !writer.virtual_reveal_retried {
+                    // Caret block fell outside this frame's virtualized slice (e.g. after a large
+                    // multi-block paste or height-estimate shift): jump to its estimated offset
+                    // and retry reveal once on the next frame so it renders immediately.
+                    let active_top = writer.prose.active_top_block_index();
+                    if let Some(est_y) = self.layout.borrow().estimated_y_for_block(active_top) {
+                        let view_h = f32::from(writer.scroll.bounds().size.height).max(400.0);
+                        let target_y = (est_y - view_h * 0.35).max(0.0);
+                        writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                        scrolled_for_reveal = true;
+                    }
+                    writer.virtual_reveal_retried = true;
+                    need_virtual_refresh = true;
+                } else {
+                    writer.virtual_reveal_retried = false;
+                    writer.jump_to_top = false;
+                    writer.reveal = false;
                 }
-                writer.jump_to_top = false;
-                writer.reveal = false;
             }
-            if need_overlay_refresh && layout_count > 0 {
+            if is_virtualized {
+                let cur_scroll = f32::from(-writer.scroll.offset().y).max(0.0);
+                if (cur_scroll - last_virtual_scroll_y).abs() >= 120.0
+                    && writer
+                        .last_virtual_notify_y
+                        .is_none_or(|prev| (prev - cur_scroll).abs() >= 2.0)
+                {
+                    writer.last_virtual_notify_y = Some(cur_scroll);
+                    need_virtual_refresh = true;
+                } else if (cur_scroll - last_virtual_scroll_y).abs() < 2.0 {
+                    writer.last_virtual_notify_y = None;
+                }
+            } else {
+                writer.last_virtual_notify_y = None;
+            }
+            // Push fresh post-layout IME cursor coordinates to Wayland/X11/OS text services
+            // once every TextBlockElement has recorded this frame's exact screen bounds.
+            let mut need_post_scroll_ime_frame = false;
+            if !writer.read_only
+                && writer.caret_placed
+                && writer.is_prose_mode()
+                && writer.focus_handle_clone().is_focused(window)
+            {
+                let cur_scroll_y = f32::from(-writer.scroll.offset().y);
+                let scroll_changed =
+                    scrolled_for_reveal || (cur_scroll_y - layout_scroll_y).abs() >= 0.5;
+                let layout = self.layout.borrow();
+                let fresh_ime = if let Some(pre) = writer.prose.preedit() {
+                    let b = layout
+                        .exact_preedit_line_anchor(
+                            pre.from,
+                            pre.to,
+                            writer.caret_downstream,
+                            cur_scroll_y,
+                        )
+                        .or_else(|| {
+                            layout.exact_ime_line_bounds_at_scroll(
+                                pre.from,
+                                writer.caret_downstream,
+                                cur_scroll_y,
+                            )
+                        });
+                    if let Some(bounds) = b {
+                        writer.preedit_anchor_bounds = Some((pre.from, cur_scroll_y, bounds));
+                    }
+                    b
+                } else {
+                    writer.preedit_anchor_bounds = None;
+                    layout.exact_ime_line_bounds_at_scroll(
+                        writer.prose.selection().head(),
+                        writer.caret_downstream,
+                        cur_scroll_y,
+                    )
+                };
+                if let Some(bounds) = fresh_ime {
+                    need_post_scroll_ime_frame = writer.sync_ime_after_prepaint(
+                        bounds,
+                        cur_scroll_y,
+                        scroll_changed,
+                        window,
+                    );
+                }
+            }
+            if (need_overlay_refresh && layout_count > 0)
+                || need_virtual_refresh
+                || need_post_scroll_ime_frame
+            {
                 cx.notify();
             }
         });

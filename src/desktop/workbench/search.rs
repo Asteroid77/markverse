@@ -75,9 +75,16 @@ impl Workbench {
     }
     pub(in crate::desktop) fn open_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.cancel_input(w, c);
-        if self.active_writer().is_none() {
+        let Some(writer) = self.active_writer() else {
             return;
-        }
+        };
+        writer.update(c, |wr, c| {
+            if wr.is_prose_mode() && wr.prose.has_inline_reveal() {
+                let prev_rev = wr.prose.committed_revision();
+                wr.prose.commit_inline_reveal();
+                wr.finish_prose_navigation(prev_rev, w, c);
+            }
+        });
         self.capture_search_scope(false, c);
         self.search_open = true;
         self.sync_writer_bubble_suppression(true, c);
@@ -136,10 +143,17 @@ impl Workbench {
         {
             writer.update(c, |writer, c| {
                 if writer.uses_prose_canvas() {
-                    writer.prose.set_text_selection(range.start, range.end);
+                    let prev_rev = writer.prose.committed_revision();
+                    writer
+                        .prose
+                        .set_text_selection_no_reveal(range.start, range.end);
                     writer.caret_placed = true;
-                    writer.reveal = true;
-                    c.notify();
+                    if writer.prose.committed_revision() != prev_rev {
+                        writer.after_prose_edit(w, c);
+                    } else {
+                        writer.reveal = true;
+                        c.notify();
+                    }
                 } else {
                     writer.select_source(range, w, c);
                 }
@@ -178,6 +192,14 @@ impl Workbench {
         }
         let replacement = self.replace.read(c).value().to_string();
         if entity.read(c).is_prose_mode() {
+            if entity.read(c).prose.has_inline_reveal() {
+                entity.update(c, |writer, c| {
+                    let prev_rev = writer.prose.committed_revision();
+                    writer.prose.commit_inline_reveal();
+                    writer.finish_prose_navigation(prev_rev, w, c);
+                });
+                self.find_matches(c);
+            }
             let targets: Vec<std::ops::Range<usize>> = if all {
                 self.matches.clone()
             } else if let Some(r) = self.matches.get(self.match_index).cloned() {
@@ -185,6 +207,9 @@ impl Workbench {
             } else {
                 return;
             };
+            if targets.is_empty() {
+                return;
+            }
             entity.update(c, |writer, c| {
                 if writer.prose.replace_visual_matches(&targets, &replacement) {
                     writer.after_prose_edit(w, c);
@@ -267,6 +292,14 @@ impl Workbench {
             return;
         }
         self.cancel_input(w, c);
+        entity.update(c, |wr, c| {
+            if wr.is_prose_mode() {
+                let prev_rev = wr.prose.committed_revision();
+                if wr.prose.commit_inline_reveal() {
+                    wr.finish_prose_navigation(prev_rev, w, c);
+                }
+            }
+        });
         let writer = entity.read(c);
         let anchor = writer.active_link_anchor_point();
         let revision = if writer.is_prose_mode() {

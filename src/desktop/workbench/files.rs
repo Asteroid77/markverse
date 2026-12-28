@@ -438,7 +438,7 @@ impl Workbench {
         let mut backed_ids = Vec::new();
         let mut untitled_indices = Vec::new();
         for (idx, tab) in self.tabs.iter().enumerate() {
-            if !tab.dirty(c) || tab.saving {
+            if (!tab.dirty(c) && !self.ext_tab_has_memory_drawers(tab.id)) || tab.saving {
                 continue;
             }
             if tab.file.is_some() {
@@ -575,7 +575,12 @@ impl Workbench {
                                 false,
                                 c,
                             );
-                            s.ext_on_tab_saved(id, prev_path.as_deref(), &path, c);
+                            let drawers_migrated =
+                                s.ext_on_tab_saved(id, prev_path.as_deref(), &path, c);
+                            if !drawers_migrated {
+                                s.save_and_exit = false;
+                                s.quit_after_close = false;
+                            }
                             if let Some(dir) = s.folder.clone() {
                                 let saved_key =
                                     crate::desktop::recent_path_key(&path.to_string_lossy());
@@ -599,7 +604,7 @@ impl Workbench {
                         }
                         s.session_changed();
                         if let Some(all) = close {
-                            if !s.tabs[index].dirty(c) {
+                            if !s.tabs[index].dirty(c) && !s.ext_tab_has_memory_drawers(id) {
                                 s.discard_close(index, all, w, c);
                             } else {
                                 s.show_panel(Panel::Close { index, window: all }, w, c);

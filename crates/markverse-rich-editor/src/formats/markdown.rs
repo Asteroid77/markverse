@@ -2217,4 +2217,34 @@ mod tests {
         let hdoc2 = f.parse(&schema, &hout).unwrap();
         assert!(hdoc2.eq(&hdoc), "heading <br> did not round-trip: {hout}");
     }
+
+    #[test]
+    fn inline_code_inside_bold_and_link_preserves_enclosing_marks_and_round_trips() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+
+        for md in [
+            "**滚动后虚拟窗口未及时重算（`src/desktop/prose_view/hooks.rs`）**：\n",
+            "[查看 `hooks.rs` 源码](https://example.com)\n",
+            "~~删除 `old_fn()` 接口~~\n",
+            "**`bold_code`**\n",
+        ] {
+            let doc = f.parse(&schema, md).unwrap();
+            let out = f.serialize(&doc).unwrap();
+            assert_eq!(out, md, "round-trip drifted for {md:?}");
+        }
+
+        // Verify the bold mark stays continuous across the inline code child.
+        let doc = f
+            .parse(
+                &schema,
+                "**滚动后虚拟窗口未及时重算（`src/desktop/prose_view/hooks.rs`）**：\n",
+            )
+            .unwrap();
+        let para = doc.child(0);
+        let code_child = para.child(1);
+        assert_eq!(code_child.text(), Some("src/desktop/prose_view/hooks.rs"));
+        assert!(code_child.marks().iter().any(|m| m.ty().name() == "code"));
+        assert!(code_child.marks().iter().any(|m| m.ty().name() == "bold"));
+    }
 }

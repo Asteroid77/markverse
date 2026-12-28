@@ -3,6 +3,7 @@
 //! Keeps main `.md` files 100% byte-clean while storing each drawer as an independent
 //! UTF-8 Markdown file alongside a bounded ordered `manifest.json`.
 
+use crate::fs_guard;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -66,7 +67,7 @@ pub fn parse_drawer_href(href: &str) -> Option<String> {
     is_safe_component(rest).then(|| rest.to_owned())
 }
 
-/// Validate a drawer id/filename component to prevent path traversal.
+/// Validate a drawer id/filename component to prevent path traversal and OS-reserved names.
 /// Max length is 90 bytes so `{id}.md` is always <= 93 bytes.
 fn is_safe_component(s: &str) -> bool {
     !s.is_empty()
@@ -75,6 +76,7 @@ fn is_safe_component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         && !s.contains("..")
         && !s.starts_with('.')
+        && !fs_guard::is_windows_reserved_stem(s)
 }
 
 fn slugify_stem(stem: &str) -> String {
@@ -163,8 +165,10 @@ fn manifest_path(dir: &Path) -> PathBuf {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs_guard::reject_managed_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create drawer directory failed: {e}"))?;
+        fs_guard::reject_managed_symlinks(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -202,6 +206,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn load_manifest(dir: &Path) -> Result<Option<DrawerManifest>, String> {
     let path = manifest_path(dir);
+    fs_guard::reject_managed_symlinks(&path)?;
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -215,7 +220,8 @@ fn load_manifest(dir: &Path) -> Result<Option<DrawerManifest>, String> {
     }
     let bytes = fs::read(&path).map_err(|e| format!("read manifest failed: {e}"))?;
     let mut manifest: DrawerManifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid drawer manifest: {e}"))?;
+        serde_json::from_slice(fs_guard::strip_utf8_bom_bytes(&bytes))
+            .map_err(|e| format!("invalid drawer manifest: {e}"))?;
     if manifest.schema_version > MANIFEST_SCHEMA_VERSION {
         return Err(format!(
             "unsupported drawer manifest schema version {}",
@@ -300,7 +306,12 @@ pub fn create_drawer_with_id(
     }
     let id = match preferred_id {
         Some(raw) if !is_safe_component(raw) => return Err("invalid drawer id".to_owned()),
-        Some(raw) if manifest.drawers.iter().any(|d| d.id == raw) => {
+        Some(raw)
+            if manifest
+                .drawers
+                .iter()
+                .any(|d| d.id.eq_ignore_ascii_case(raw)) =>
+        {
             return Err(format!("drawer id '{raw}' already exists"));
         }
         Some(raw) if fs::symlink_metadata(dir.join(format!("{raw}.md"))).is_ok() => {
@@ -312,7 +323,10 @@ pub fn create_drawer_with_id(
         None => {
             let mut candidate = generate_drawer_id(&manifest.drawers);
             let mut bump = 1u32;
-            while manifest.drawers.iter().any(|d| d.id == candidate)
+            while manifest
+                .drawers
+                .iter()
+                .any(|d| d.id.eq_ignore_ascii_case(&candidate))
                 || fs::symlink_metadata(dir.join(format!("{candidate}.md"))).is_ok()
             {
                 if bump >= 10_000 {
@@ -331,9 +345,13 @@ pub fn create_drawer_with_id(
         file: file.clone(),
         updated_at_ms: now_ms(),
     };
-    atomic_write(&dir.join(&file), initial_markdown.as_bytes())?;
+    let drawer_file = dir.join(&file);
+    atomic_write(&drawer_file, initial_markdown.as_bytes())?;
     manifest.drawers.push(meta.clone());
-    save_manifest(&dir, &manifest)?;
+    if let Err(err) = save_manifest(&dir, &manifest) {
+        let _ = fs::remove_file(&drawer_file);
+        return Err(err);
+    }
     Ok(meta)
 }
 
@@ -467,13 +485,40 @@ pub fn migrate_doc_drawers(
         return Ok(());
     }
     if let Some(parent) = new_dir.parent() {
+        fs_guard::reject_managed_symlinks(parent)?;
         fs::create_dir_all(parent)
             .map_err(|e| format!("create target drawer parent failed: {e}"))?;
     }
+    fs_guard::reject_managed_symlinks(&old_dir)?;
+    fs_guard::reject_managed_symlinks(&new_dir)?;
     if new_dir.exists() {
         return Err("target sidecar drawer directory already exists".to_owned());
     }
-    fs::rename(&old_dir, &new_dir).map_err(|e| format!("migrate drawer directory failed: {e}"))?;
+    if let Err(err) = fs::rename(&old_dir, &new_dir) {
+        // Cross-filesystem move fallback (e.g. EXDEV): copy regular files then remove source dir.
+        let is_cross_dev =
+            err.kind() == std::io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(18);
+        if !is_cross_dev {
+            return Err(format!("migrate drawer directory failed: {err}"));
+        }
+        fs::create_dir_all(&new_dir)
+            .map_err(|e| format!("create cross-fs drawer directory failed: {e}"))?;
+        let entries = fs::read_dir(&old_dir)
+            .map_err(|e| format!("read source drawer directory failed: {e}"))?;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() && !ft.is_symlink() {
+                let dst = new_dir.join(entry.file_name());
+                if let Err(copy_err) = fs::copy(entry.path(), &dst) {
+                    let _ = fs::remove_dir_all(&new_dir);
+                    return Err(format!("copy drawer file failed: {copy_err}"));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&old_dir);
+    }
     if let Ok(Some(mut manifest)) = load_manifest(&new_dir) {
         manifest.doc_name = new_doc_path
             .file_name()
@@ -482,6 +527,88 @@ pub fn migrate_doc_drawers(
         let _ = save_manifest(&new_dir, &manifest);
     }
     Ok(())
+}
+
+/// Migrate sidecar drawer directories for all Markdown files inside a renamed folder.
+/// Caller invokes this after `fs::rename(old_folder, new_folder)` has succeeded.
+pub fn migrate_folder_drawers(
+    old_folder: &Path,
+    new_folder: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    fn walk(
+        cur_new_dir: &Path,
+        old_folder: &Path,
+        new_folder: &Path,
+        workspace_root: Option<&Path>,
+        depth: usize,
+        first_err: &mut Option<String>,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(cur_new_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                walk(
+                    &path,
+                    old_folder,
+                    new_folder,
+                    workspace_root,
+                    depth + 1,
+                    first_err,
+                );
+            } else if ft.is_file() {
+                let is_md = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                    });
+                if !is_md {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(new_folder) {
+                    let old_doc = old_folder.join(rel);
+                    if let Err(err) = migrate_doc_drawers(&old_doc, &path, workspace_root)
+                        && first_err.is_none()
+                    {
+                        *first_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    if old_folder == new_folder || !new_folder.is_dir() {
+        return Ok(());
+    }
+    let mut first_err = None;
+    walk(
+        new_folder,
+        old_folder,
+        new_folder,
+        workspace_root,
+        0,
+        &mut first_err,
+    );
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -586,6 +713,78 @@ mod tests {
         let found = list_drawers(&local_doc, Some(parent_ws)).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "k1");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn migrate_folder_drawers_moves_nested_doc_sidecars() {
+        let ws = temp_workspace("folder-migrate");
+        let old_dir = ws.join("finance");
+        let nested_dir = old_dir.join("deep");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let doc_a = old_dir.join("a.md");
+        let doc_b = nested_dir.join("b.markdown");
+        fs::write(&doc_a, "# A\n").unwrap();
+        fs::write(&doc_b, "# B\n").unwrap();
+
+        create_drawer_with_id(&doc_a, Some(&ws), Some("da"), "A详情", "内容A").unwrap();
+        create_drawer_with_id(&doc_b, Some(&ws), Some("db"), "B详情", "内容B").unwrap();
+
+        let new_dir = ws.join("invest");
+        fs::rename(&old_dir, &new_dir).unwrap();
+        migrate_folder_drawers(&old_dir, &new_dir, Some(&ws)).unwrap();
+
+        let new_a = new_dir.join("a.md");
+        let new_b = new_dir.join("deep/b.markdown");
+        assert!(list_drawers(&doc_a, Some(&ws)).unwrap().is_empty());
+        assert!(list_drawers(&doc_b, Some(&ws)).unwrap().is_empty());
+        assert_eq!(
+            read_drawer_content(&new_a, Some(&ws), "da").unwrap(),
+            "内容A"
+        );
+        assert_eq!(
+            read_drawer_content(&new_b, Some(&ws), "db").unwrap(),
+            "内容B"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn guards_reserved_ids_case_collisions_bom_and_managed_symlinks() {
+        let ws = temp_workspace("guards");
+        let doc = ws.join("note.md");
+        fs::write(&doc, "# Note\n").unwrap();
+
+        assert!(create_drawer_with_id(&doc, Some(&ws), Some("CON"), "Bad", "x").is_err());
+        assert!(create_drawer_with_id(&doc, Some(&ws), Some("nul.md"), "Bad", "x").is_err());
+        assert!(parse_drawer_href("drawer:LPT1").is_none());
+
+        create_drawer_with_id(&doc, Some(&ws), Some("MyDrawer"), "Title", "body").unwrap();
+        assert!(create_drawer_with_id(&doc, Some(&ws), Some("mydrawer"), "Dup", "body2").is_err());
+
+        // BOM-prefixed manifest still loads cleanly.
+        let dir = resolve_doc_drawer_dir(&doc, Some(&ws));
+        let manifest_file = dir.join("manifest.json");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend(fs::read(&manifest_file).unwrap());
+        fs::write(&manifest_file, bom_bytes).unwrap();
+        let listed = list_drawers(&doc, Some(&ws)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "MyDrawer");
+
+        #[cfg(unix)]
+        {
+            let ws_sym = temp_workspace("symlink-guard");
+            let outside = temp_workspace("symlink-target");
+            let doc_sym = ws_sym.join("s.md");
+            fs::write(&doc_sym, "# S\n").unwrap();
+            std::os::unix::fs::symlink(&outside, ws_sym.join(".markverse")).unwrap();
+            assert!(create_drawer(&doc_sym, Some(&ws_sym), "Evil", "body").is_err());
+            let _ = fs::remove_dir_all(&ws_sym);
+            let _ = fs::remove_dir_all(&outside);
+        }
 
         let _ = fs::remove_dir_all(&ws);
     }

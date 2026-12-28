@@ -1,4 +1,5 @@
-use super::layout::ProseLayout;
+use super::canvas::advance_skipped_block_indices;
+use super::layout::{LayoutMetricsKey, ProseLayout};
 use super::preview::compute_table_col_shares;
 use gpui_kit::*;
 
@@ -50,7 +51,13 @@ fn prose_layout_table_at_distinguishes_table_interior_from_side_margins() {
 #[::core::prelude::v1::test]
 fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() {
     let mut layout = ProseLayout::default();
-    let metrics = (16.0_f32, 720.0_f32);
+    let metrics = LayoutMetricsKey {
+        prose_size: 16.0,
+        effective_col: 720.0,
+        line_height_ratio: 1.75,
+        responsive_table_cards: true,
+        table_container_w: 720.0,
+    };
     layout.reconcile_measured_heights(metrics, 1000, 0);
     for (i, h) in layout.measured_heights.iter_mut().enumerate() {
         *h = 40.0 + (i % 10) as f32 * 8.0;
@@ -72,7 +79,212 @@ fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() 
     assert_eq!(layout.measured_heights[499], before_500);
     assert_eq!(layout.measured_heights[500], after_500);
 
-    // Changing font size or column width triggers a full reset.
-    layout.reconcile_measured_heights((18.0, 720.0), 1000, 500);
+    // Changing font size, line height, or responsive table width triggers a full reset.
+    layout.reconcile_measured_heights(
+        LayoutMetricsKey {
+            prose_size: 18.0,
+            ..metrics
+        },
+        1000,
+        500,
+    );
+    assert!(layout.measured_heights.iter().all(|&h| h == 0.0));
+}
+
+#[::core::prelude::v1::test]
+fn reconcile_measured_heights_for_doc_handles_large_paste_and_same_count_replace() {
+    let mut initial = String::new();
+    for i in 0..160 {
+        initial.push_str(&format!("Paragraph number {i}\n\n"));
+    }
+    let mut engine = crate::prose_engine::ProseEngine::from_markdown(&initial);
+    let mut layout = ProseLayout::default();
+    let metrics = LayoutMetricsKey {
+        prose_size: 16.0,
+        effective_col: 720.0,
+        line_height_ratio: 1.75,
+        responsive_table_cards: true,
+        table_container_w: 720.0,
+    };
+    layout.reconcile_measured_heights_for_doc(metrics, engine.doc());
+    assert_eq!(layout.measured_heights.len(), 160);
+    for (i, h) in layout.measured_heights.iter_mut().enumerate() {
+        *h = 40.0 + (i as f32) * 2.0;
+    }
+    let h_before_paste = layout.measured_heights[10];
+    let h_tail_block = layout.measured_heights[159];
+
+    // Paste 30 paragraphs at block 20 (caret moves to block ~50 after paste).
+    let (blk20_start, _) = engine.top_block_bounds(20).unwrap();
+    engine.set_text_selection(blk20_start + 1, blk20_start + 1);
+    let mut pasted = String::new();
+    for j in 0..30 {
+        pasted.push_str(&format!("Pasted long section block {j}\n\n"));
+    }
+    assert!(engine.paste_text(&pasted));
+    let new_total = engine.doc().child_count();
+    assert!(new_total >= 185);
+
+    layout.reconcile_measured_heights_for_doc(metrics, engine.doc());
+    assert_eq!(layout.measured_heights.len(), new_total);
+    // Untouched prefix and suffix keep exact measured heights!
+    assert_eq!(layout.measured_heights[10], h_before_paste);
+    assert_eq!(layout.measured_heights[new_total - 1], h_tail_block);
+    // Newly pasted blocks in the middle are invalidated (`0.0`) rather than inheriting stale heights.
+    assert_eq!(layout.measured_heights[21], 0.0);
+    assert_eq!(layout.measured_heights[35], 0.0);
+
+    // Populate heights again, then mutate block 5 in place (same total block count!).
+    for (i, h) in layout.measured_heights.iter_mut().enumerate() {
+        *h = 50.0 + (i as f32);
+    }
+    let h_block4 = layout.measured_heights[4];
+    let h_block6 = layout.measured_heights[6];
+    let ptr_before_inplace = layout.measured_heights.as_ptr();
+    let (blk5_start, _) = engine.top_block_bounds(5).unwrap();
+    engine.set_text_selection(blk5_start + 1, blk5_start + 1);
+    assert!(engine.insert_text("EDITED "));
+    layout.reconcile_measured_heights_for_doc(metrics, engine.doc());
+    // Same-count edit must update in place without reallocating the heights buffer.
+    assert_eq!(layout.measured_heights.as_ptr(), ptr_before_inplace);
+    assert_eq!(layout.measured_heights[4], h_block4);
+    assert_eq!(layout.measured_heights[5], 0.0);
+    assert_eq!(layout.measured_heights[6], h_block6);
+}
+
+#[::core::prelude::v1::test]
+fn push_top_block_includes_outer_margins_and_accumulates_list_units() {
+    let mut layout = ProseLayout::default();
+    layout.measured_heights = vec![0.0; 3];
+    // Heading with 28px top margin and 42px inner height -> 70px total vertical footprint.
+    layout.push_top_block(
+        0,
+        0,
+        Bounds::new(point(px(0.), px(28.)), size(px(600.), px(42.))),
+        28.0,
+    );
+    assert!((layout.measured_heights[0] - 70.0).abs() < 1e-3);
+
+    // 2-item list (block_index=1): item 0 has 3px top margin, item 1 has 3px bottom margin.
+    layout.push_top_block(
+        1,
+        1,
+        Bounds::new(point(px(0.), px(100.)), size(px(600.), px(28.))),
+        3.0,
+    );
+    layout.push_top_block(
+        2,
+        1,
+        Bounds::new(point(px(0.), px(128.)), size(px(600.), px(28.))),
+        3.0,
+    );
+    assert!((layout.measured_heights[1] - 62.0).abs() < 1e-3);
+}
+
+#[::core::prelude::v1::test]
+fn ime_contains_pos_detects_stale_preedit_overflow() {
+    let mut layout = ProseLayout::default();
+    layout.layout_prose_rev = 7;
+    layout.layout_scroll_y = 100.0;
+    layout.push(super::layout::TextBlockLayout {
+        content_start: 1,
+        content_end: 10,
+        text: "abcdefghi".into(),
+        lines: Vec::new(),
+        bounds: Bounds::new(point(px(100.), px(200.)), size(px(400.), px(26.))),
+        font_size: px(16.),
+        line_height: px(26.88),
+    });
+    assert!(layout.contains_pos(1));
+    assert!(layout.contains_pos(10));
+    assert!(layout.is_fresh_for_pos(7, 5));
+    // Mid-paragraph edit bumps `prose.revision()` even when `pre.to <= old content_end`:
+    // `is_fresh_for_pos` must reject the stale pre-edit layout instead of false-positiving.
+    assert!(!layout.is_fresh_for_pos(8, 5));
+    // Preedit extending past stale `content_end` must report `false` so IME returns
+    // locked composition-start anchor instead of jumping to a fallback line/block.
+    assert!(!layout.contains_pos(12));
+    assert!(!layout.is_fresh_for_pos(7, 12));
+    assert!(layout.exact_ime_line_bounds(12, true).is_none());
+}
+
+#[::core::prelude::v1::test]
+fn ime_scroll_delta_compensation_eliminates_pre_scroll_jump() {
+    let raw = Bounds::new(point(px(394.), px(626.)), size(px(1.5), px(26.)));
+    // Scrolling viewport DOWN by +64px shifts content UP by -64px on screen (626 -> 562).
+    let scrolled_down = crate::desktop::writer::shift_ime_bounds_for_scroll(raw, 100.0, 164.0);
+    assert!((f32::from(scrolled_down.origin.y) - 562.0).abs() < 1e-3);
+    assert!((f32::from(scrolled_down.origin.x) - 394.0).abs() < 1e-3);
+    // Scrolling viewport UP by -64px shifts content DOWN by +64px on screen (626 -> 690).
+    let scrolled_up = crate::desktop::writer::shift_ime_bounds_for_scroll(raw, 100.0, 36.0);
+    assert!((f32::from(scrolled_up.origin.y) - 690.0).abs() < 1e-3);
+}
+
+#[::core::prelude::v1::test]
+fn selection_row_range_has_no_f32_drift() {
+    for fs in [14.0_f32, 15.0, 16.0, 17.0, 18.0, 20.0] {
+        for ratio in [1.5_f32, 1.6, 1.65, 1.68, 1.7, 1.75, 1.8] {
+            let lh = fs * ratio;
+            for n in 1usize..20 {
+                let end_y = (n as f32) * lh;
+                let start_row = (0.0_f32 / lh).round().max(0.0) as usize;
+                let end_row = (end_y / lh).round().max(0.0) as usize;
+                assert_eq!(start_row, 0);
+                assert_eq!(end_row, n, "fs={fs} ratio={ratio} n={n}");
+            }
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn advance_skipped_block_indices_counts_nested_tables_code_and_tasks() {
+    let md = "\
+> Quote with code:
+>
+> ```rust
+> fn a() {}
+> ```
+
+- [ ] Task 1
+- [x] Task 2
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+```js
+console.log(1);
+```
+";
+    let engine = crate::prose_engine::ProseEngine::from_markdown(md);
+    let doc = engine.doc();
+    let mut code_idx = 0;
+    let mut task_idx = 0;
+    let mut table_idx = 0;
+    for i in 0..doc.child_count() {
+        advance_skipped_block_indices(doc.child(i), &mut code_idx, &mut task_idx, &mut table_idx);
+    }
+    assert_eq!(code_idx, 2);
+    assert_eq!(task_idx, 2);
+    assert_eq!(table_idx, 1);
+
+    // Changing line_height_ratio or responsive_table_cards invalidates LayoutMetricsKey cache.
+    let mut layout = ProseLayout::default();
+    let m1 = LayoutMetricsKey {
+        prose_size: 16.0,
+        effective_col: 720.0,
+        line_height_ratio: 1.75,
+        responsive_table_cards: true,
+        table_container_w: 420.0,
+    };
+    layout.reconcile_measured_heights_for_doc(m1, doc);
+    layout.measured_heights.fill(55.0);
+    layout.reconcile_measured_heights_for_doc(
+        LayoutMetricsKey {
+            responsive_table_cards: false,
+            ..m1
+        },
+        doc,
+    );
     assert!(layout.measured_heights.iter().all(|&h| h == 0.0));
 }

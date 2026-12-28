@@ -337,7 +337,7 @@ impl Workbench {
                     }
                     8 => {
                         self.panel = None;
-                        writer.update(c, |writer, c| writer.copy_plain_text(c));
+                        writer.update(c, |writer, c| writer.copy_plain_text(w, c));
                         self.focus_writer(w, c);
                         c.notify();
                     }
@@ -2056,7 +2056,7 @@ impl Workbench {
                                 .on_click(cx.listener(|s, _, w, c| {
                                     s.panel = None;
                                     if let Some(writer) = s.active_writer() {
-                                        writer.update(c, |writer, c| writer.copy_plain_text(c));
+                                        writer.update(c, |writer, c| writer.copy_plain_text(w, c));
                                     }
                                     s.focus_writer(w, c);
                                     c.notify();
@@ -2151,7 +2151,7 @@ impl Workbench {
                                 .on_click(cx.listener(|s, _, w, c| {
                                     s.panel = None;
                                     if let Some(writer) = s.active_writer() {
-                                        writer.update(c, |writer, c| writer.copy_plain_text(c));
+                                        writer.update(c, |writer, c| writer.copy_plain_text(w, c));
                                     }
                                     s.focus_writer(w, c);
                                     c.notify();

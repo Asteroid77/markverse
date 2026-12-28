@@ -301,6 +301,7 @@ impl Workbench {
         c: &mut Context<Self>,
     ) {
         self.cancel_input(w, c);
+        self.ext_clear_term_popover(c);
         self.panel_anchor = w.mouse_position();
         self.panel_highlight = None;
         self.view_export_submenu = false;
@@ -409,7 +410,11 @@ impl Workbench {
         if self.tabs[index].saving {
             return;
         }
-        if self.tabs[index].dirty(c) || self.ext_tab_has_memory_drawers(self.tabs[index].id) {
+        let tab_id = self.tabs[index].id;
+        if self.ext_tab_owns_open_drawer(tab_id) && self.ext_flush_drawer_now(c).is_err() {
+            return;
+        }
+        if self.tabs[index].dirty(c) || self.ext_tab_has_memory_drawers(tab_id) {
             self.show_panel(
                 Panel::Close {
                     index,
@@ -423,7 +428,11 @@ impl Workbench {
         }
     }
     pub(in crate::desktop) fn has_saving_or_dirty_tabs(&self, c: &App) -> bool {
-        self.tabs.iter().any(|t| t.saving || t.dirty(c))
+        self.ext_has_unsaved_drawer_edits(c)
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.saving || t.dirty(c) || self.ext_tab_has_memory_drawers(t.id))
     }
     pub(in crate::desktop) fn has_persistent_journal(&self) -> bool {
         !self.ephemeral && self.journal.is_some()
@@ -513,7 +522,7 @@ impl Workbench {
         let removed_id = self.tabs[index].id;
         self.panel = None;
         // Flush any dirty drawer belonging to the closed tab BEFORE removing it from `tabs`.
-        if self.active == index {
+        if self.active == index || self.ext_tab_owns_open_drawer(removed_id) {
             let _ = self.ext_flush_drawer_now(c);
         }
         self.tabs.remove(index);
@@ -551,7 +560,7 @@ impl Workbench {
     }
     fn close_tabs_matching(
         &mut self,
-        predicate: impl Fn(usize, &TabState, &App) -> bool,
+        predicate: impl Fn(usize, &TabState, bool, &App) -> bool,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
@@ -559,11 +568,16 @@ impl Workbench {
         let mut skipped_dirty = 0usize;
         // Iterate in reverse so indices remain valid as tabs are removed.
         for i in (0..self.tabs.len()).rev() {
-            let tab = &self.tabs[i];
-            if !predicate(i, tab, c) {
+            let tab_id = self.tabs[i].id;
+            let has_mem_drawers = self.ext_tab_has_memory_drawers(tab_id);
+            if !predicate(i, &self.tabs[i], has_mem_drawers, c) {
                 continue;
             }
-            if tab.dirty(c) {
+            if self.tabs[i].dirty(c) || has_mem_drawers {
+                skipped_dirty += 1;
+                continue;
+            }
+            if self.ext_tab_owns_open_drawer(tab_id) && self.ext_flush_drawer_now(c).is_err() {
                 skipped_dirty += 1;
                 continue;
             }
@@ -591,7 +605,7 @@ impl Workbench {
         let Some(keep_id) = self.tabs.get(keep_index).map(|t| t.id) else {
             return;
         };
-        self.close_tabs_matching(|_, tab, _| tab.id != keep_id, w, c);
+        self.close_tabs_matching(|_, tab, _, _| tab.id != keep_id, w, c);
     }
     pub(in crate::desktop) fn close_tabs_right(
         &mut self,
@@ -599,10 +613,14 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        self.close_tabs_matching(|i, _, _| i > pivot_index, w, c);
+        self.close_tabs_matching(|i, _, _, _| i > pivot_index, w, c);
     }
     pub(in crate::desktop) fn close_clean_tabs(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        self.close_tabs_matching(|_, tab, cx| !tab.dirty(cx), w, c);
+        self.close_tabs_matching(
+            |_, tab, has_mem_drawers, cx| !tab.dirty(cx) && !has_mem_drawers,
+            w,
+            c,
+        );
     }
     pub(in crate::desktop) fn autosave_dirty_tabs(
         &mut self,

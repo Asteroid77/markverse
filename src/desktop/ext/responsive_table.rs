@@ -23,9 +23,12 @@ use markverse_ext_knowledge::responsive_table::{
 /// Uses the measured scroll viewport width once laid out, falling back to `ext_container_width_hint`
 /// on the very first frame (e.g. when a floating drawer opens) to prevent a 1-frame grid flash.
 pub(in crate::desktop) fn effective_table_container_width(writer: &Writer) -> f32 {
-    let avail_w = writer
-        .ext_container_width_hint
-        .unwrap_or_else(|| f32::from(writer.scroll.bounds().size.width));
+    let measured = f32::from(writer.scroll.bounds().size.width);
+    let avail_w = if measured > 1.0 {
+        measured
+    } else {
+        writer.ext_container_width_hint.unwrap_or(0.0)
+    };
     if avail_w <= 1.0 {
         return 0.0;
     }
@@ -159,7 +162,7 @@ pub(in crate::desktop) fn render_stacked_prose_table(
     let r0_start = node_pos + 1;
     let r0_end = r0_start + header_row.node_size();
     let sel = writer.prose.selection();
-    let sel_in_header = writer.caret_placed && sel.from() < r0_end && sel.to() >= r0_start;
+    let sel_in_header = writer.caret_placed && sel.from() >= r0_start && sel.to() <= r0_end;
     let header_editor_pinned = writer.ext_table_edit_header.contains(&my_table_id);
     let show_header_editor = !writer.read_only && (sel_in_header || header_editor_pinned);
 
@@ -207,18 +210,20 @@ pub(in crate::desktop) fn render_stacked_prose_table(
             } else {
                 "展开并原地编辑表头列名"
             })
-            .on_click(cx.listener(move |s, _, _, c| {
+            .on_click(cx.listener(move |s, _, w, c| {
                 if show_header_editor {
                     s.ext_table_edit_header.remove(&my_table_id);
-                    // If the caret is still inside row 0 (`sel_in_header`), move it into row 1
-                    // so the header editor actually collapses immediately.
+                    // If the caret/selection is still inside row 0 (`sel_in_header`), move it
+                    // into row 1 so the header editor actually collapses immediately.
                     let cur_sel = s.prose.selection();
-                    if s.caret_placed && cur_sel.from() < r0_end && cur_sel.to() >= r0_start {
+                    if s.caret_placed && cur_sel.from() >= r0_start && cur_sel.to() <= r0_end {
                         if !s.prose.focus_block(r0_end) {
                             s.caret_placed = false;
                         }
                         s.prose_overlay_dirty = true;
+                        s.changed(w, c);
                     }
+                    s.focus(w, c);
                 } else {
                     s.ext_table_edit_header.insert(my_table_id);
                 }

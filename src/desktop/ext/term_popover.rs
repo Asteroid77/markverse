@@ -44,6 +44,9 @@ pub(in crate::desktop) fn render_term_popover(
     p: Palette,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
+    if wb.panel.is_some() || wb.ext_host.has_modal_open() {
+        return None;
+    }
     let pop = wb.ext_host.term_popover.as_ref()?;
     if !pop.visible {
         return None;

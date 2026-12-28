@@ -147,27 +147,187 @@ pub fn enhance_exported_html(
     highlight_auto_terms_in_html(&upgraded_links, index)
 }
 
+fn scan_html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let rest = html.get(start..)?;
+    if let Some(after) = rest.strip_prefix("<!--") {
+        let rel = after.find("-->")?;
+        return Some(start + 4 + rel + 2);
+    }
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        let rel = after.find("]]>")?;
+        return Some(start + 9 + rel + 2);
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(start + i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the closing tag `</script>` or `</style>` (case-insensitive) starting at `from`,
+/// returning the byte index immediately after its `>`.
+fn scan_raw_html_element_end(html: &str, from: usize, tag_name: &str) -> usize {
+    let needle = format!("</{tag_name}");
+    let lower = html[from..].to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find(&needle) {
+        let pos = search + rel;
+        let after_name = pos + needle.len();
+        let bytes = lower.as_bytes();
+        if matches!(
+            bytes.get(after_name).copied(),
+            Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
+        ) && let Some(gt_rel) = lower[after_name..].find('>')
+        {
+            return from + after_name + gt_rel + 1;
+        }
+        search = after_name;
+    }
+    html.len()
+}
+
+/// Match an opaque HTML character/numeric reference starting at `&` (e.g. `&mdash;`, `&copy;`,
+/// `&#8212;`, `&#x2014;`) and return its total byte length so auto-term matching never splits
+/// inside an entity name.
+fn match_opaque_html_entity(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    let semi = rest[1..].find(';')?;
+    if semi == 0 || semi > 32 {
+        return None;
+    }
+    let body = &bytes[1..1 + semi];
+    let valid = if body.first() == Some(&b'#') {
+        let num = &body[1..];
+        if num.first().is_some_and(|b| *b == b'x' || *b == b'X') {
+            num.len() > 1 && num[1..].iter().all(u8::is_ascii_hexdigit)
+        } else {
+            !num.is_empty() && num.iter().all(u8::is_ascii_digit)
+        }
+    } else {
+        body.iter().all(u8::is_ascii_alphanumeric)
+    };
+    valid.then_some(semi + 2)
+}
+
+/// Decode basic XML/HTML entities in `segment` while maintaining an exact byte-offset map
+/// from each decoded byte boundary back to its starting byte in `segment`, plus excluded ranges
+/// for opaque named/numeric entities (`&mdash;`, `&copy;`, `&#8212;`) so they copy verbatim
+/// without double-escaping or partial-entity term matches.
+fn decode_segment_with_raw_map(segment: &str) -> (String, Vec<usize>, Vec<std::ops::Range<usize>>) {
+    let mut decoded = String::with_capacity(segment.len());
+    let mut raw_map = Vec::with_capacity(segment.len() + 1);
+    let mut excluded = Vec::new();
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &segment[i..];
+            let basic = if rest.starts_with("&lt;") {
+                Some(('<', 4))
+            } else if rest.starts_with("&gt;") {
+                Some(('>', 4))
+            } else if rest.starts_with("&quot;") {
+                Some(('"', 6))
+            } else if rest.starts_with("&#39;") {
+                Some(('\'', 5))
+            } else if rest.starts_with("&apos;") {
+                Some(('\'', 6))
+            } else if rest.starts_with("&amp;") {
+                Some(('&', 5))
+            } else if rest.starts_with("&nbsp;") {
+                Some((' ', 6))
+            } else {
+                None
+            };
+            if let Some((ch, ent_len)) = basic {
+                let mut buf = [0u8; 4];
+                let enc = ch.encode_utf8(&mut buf);
+                for _ in enc.as_bytes() {
+                    raw_map.push(i);
+                }
+                decoded.push(ch);
+                i += ent_len;
+                continue;
+            }
+            if let Some(ent_len) = match_opaque_html_entity(rest) {
+                let dec_start = decoded.len();
+                for off in 0..ent_len {
+                    raw_map.push(i + off);
+                }
+                decoded.push_str(&rest[..ent_len]);
+                excluded.push(dec_start..decoded.len());
+                i += ent_len;
+                continue;
+            }
+        }
+        let ch = segment[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        for b_off in 0..clen {
+            raw_map.push(i + b_off);
+        }
+        decoded.push(ch);
+        i += clen;
+    }
+    raw_map.push(segment.len());
+    (decoded, raw_map, excluded)
+}
+
 fn upgrade_term_links(html: &str, index: &GlossaryIndex) -> String {
     let mut out = String::with_capacity(html.len() + 128);
-    let mut cursor = 0usize;
-    while let Some(rel) = html[cursor..].find("<a ") {
-        let start = cursor + rel;
-        out.push_str(&html[cursor..start]);
-        let Some(tag_end_rel) = html[start..].find('>') else {
-            out.push_str(&html[start..]);
-            return out;
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next = html[i..].find('<').map_or(html.len(), |r| i + r);
+            out.push_str(&html[i..next]);
+            i = next;
+            continue;
+        }
+        let Some(tag_end) = scan_html_tag_end(html, i) else {
+            out.push_str(&html[i..]);
+            break;
         };
-        let tag_end = start + tag_end_rel;
-        let open_tag = &html[start..=tag_end];
-        let Some(close_rel) = html[tag_end + 1..].find("</a>") else {
-            out.push_str(&html[start..]);
-            return out;
-        };
-        let inner_start = tag_end + 1;
-        let inner_end = inner_start + close_rel;
-        let inner_html = &html[inner_start..inner_end];
-
-        if let Some(raw_href) = extract_href_attr(open_tag) {
+        let open_tag = &html[i..=tag_end];
+        if open_tag.starts_with("<!--") || open_tag.starts_with("<![CDATA[") {
+            out.push_str(open_tag);
+            i = tag_end + 1;
+            continue;
+        }
+        let lower = open_tag.to_ascii_lowercase();
+        let tag_name = extract_tag_name(&lower);
+        if !lower.starts_with("</")
+            && !lower.ends_with("/>")
+            && matches!(tag_name, "script" | "style")
+        {
+            let raw_end = scan_raw_html_element_end(html, tag_end + 1, tag_name);
+            out.push_str(&html[i..raw_end]);
+            i = raw_end;
+            continue;
+        }
+        if tag_name == "a"
+            && !lower.starts_with("</")
+            && !lower.ends_with("/>")
+            && let Some(raw_href) = extract_href_attr(open_tag)
+            && let Some(close_rel) = html[tag_end + 1..].find("</a>")
+        {
+            let inner_start = tag_end + 1;
+            let inner_end = inner_start + close_rel;
+            let inner_html = &html[inner_start..inner_end];
             let unescaped_href = unescape_basic_html(&raw_href);
             let plain_label = strip_tags(inner_html);
             if let Some(resolved) = index.resolve_explicit(&plain_label, &unescaped_href) {
@@ -177,15 +337,13 @@ fn upgrade_term_links(html: &str, index: &GlossaryIndex) -> String {
                     resolved.definition.as_deref(),
                     resolved.scope,
                 ));
-                cursor = inner_end + 4;
+                i = inner_end + 4;
                 continue;
             }
         }
-
-        out.push_str(&html[start..inner_end + 4]);
-        cursor = inner_end + 4;
+        out.push_str(open_tag);
+        i = tag_end + 1;
     }
-    out.push_str(&html[cursor..]);
     out
 }
 
@@ -248,13 +406,16 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            let Some(end_rel) = html[i..].find('>') else {
+            let Some(end) = scan_html_tag_end(html, i) else {
                 out.push_str(&html[i..]);
                 break;
             };
-            let end = i + end_rel;
             let tag = &html[i..=end];
-            if tag.starts_with("<!--") || tag.starts_with("<!") || tag.starts_with("<?") {
+            if tag.starts_with("<!--")
+                || tag.starts_with("<![CDATA[")
+                || tag.starts_with("<!")
+                || tag.starts_with("<?")
+            {
                 out.push_str(tag);
                 i = end + 1;
                 continue;
@@ -263,6 +424,12 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
             let is_closing = lower.starts_with("</");
             let is_self_closing = lower.ends_with("/>");
             let tag_name = extract_tag_name(&lower);
+            if !is_closing && !is_self_closing && matches!(tag_name, "script" | "style") {
+                let raw_end = scan_raw_html_element_end(html, end + 1, tag_name);
+                out.push_str(&html[i..raw_end]);
+                i = raw_end;
+                continue;
+            }
             let is_skip_root = matches!(
                 tag_name,
                 "pre"
@@ -308,25 +475,28 @@ fn highlight_auto_terms_in_html(html: &str, index: &GlossaryIndex) -> String {
             if skip_roots > 0 || segment.trim().is_empty() {
                 out.push_str(segment);
             } else {
-                // Decode entities before matching so `&amp;` isn't corrupted and terms like `R&D` match.
-                let decoded = unescape_basic_html(segment);
-                let hits = find_auto_terms(&decoded, &[], index);
+                // Decode basic entities with an exact byte map back to `segment` so matching
+                // finds terms like `R&D` while untouched entities (`&nbsp;`, `&mdash;`, `&copy;`) copy verbatim.
+                let (decoded, raw_map, excluded) = decode_segment_with_raw_map(segment);
+                let hits = find_auto_terms(&decoded, &excluded, index);
                 if hits.is_empty() {
                     out.push_str(segment);
                 } else {
-                    let mut pos = 0usize;
+                    let mut raw_pos = 0usize;
                     for hit in hits {
-                        out.push_str(&escape_html(&decoded[pos..hit.byte_range.start]));
-                        let matched_escaped = escape_html(&decoded[hit.byte_range.clone()]);
+                        let raw_start = raw_map[hit.byte_range.start];
+                        let raw_end = raw_map[hit.byte_range.end];
+                        out.push_str(&segment[raw_pos..raw_start]);
+                        let matched_raw_html = &segment[raw_start..raw_end];
                         out.push_str(&render_capsule_html(
-                            &matched_escaped,
+                            matched_raw_html,
                             &hit.entry.term,
                             Some(&hit.entry.definition),
                             hit.entry.scope,
                         ));
-                        pos = hit.byte_range.end;
+                        raw_pos = raw_end;
                     }
-                    out.push_str(&escape_html(&decoded[pos..]));
+                    out.push_str(&segment[raw_pos..]);
                 }
             }
             i = next_tag;
@@ -402,5 +572,39 @@ mod tests {
         assert!(out.contains("R&amp;D<span class=\"mv-term-tip\">"));
         assert!(out.contains("&amp;lt;tag&amp;gt;"));
         assert_eq!(out.matches("class=\"mv-term\"").count(), 2);
+    }
+
+    #[test]
+    fn preserves_comments_scripts_quoted_gt_and_named_entities() {
+        let idx = GlossaryIndex::build(
+            vec![
+                TermEntry {
+                    id: None,
+                    term: "PE".into(),
+                    definition: "市盈率".into(),
+                    scope: TermScope::Document,
+                },
+                TermEntry {
+                    id: None,
+                    term: "copy".into(),
+                    definition: "复制".into(),
+                    scope: TermScope::Document,
+                },
+            ],
+            vec![],
+            vec![],
+        );
+        let html = concat!(
+            "<!-- comment a > b PE -->",
+            "<script>if (a < b && c > d) { const x = 'PE'; }</script>",
+            "<div title=\"x > y PE\">PE&nbsp;&mdash;&copy;2026</div>"
+        );
+        let out = enhance_exported_html(html, &idx, true);
+        assert!(out.contains("<!-- comment a > b PE -->"));
+        assert!(out.contains("<script>if (a < b && c > d) { const x = 'PE'; }</script>"));
+        assert!(out.contains("<div title=\"x > y PE\">"));
+        assert!(out.contains("&nbsp;&mdash;&copy;2026"));
+        // Only the prose `PE` inside `<div>` should be wrapped; `copy` inside `&copy;` must not.
+        assert_eq!(out.matches("class=\"mv-term\"").count(), 1);
     }
 }

@@ -184,6 +184,7 @@ pub(super) struct StyledSpan {
     pub(super) code: bool,
     pub(super) math: bool,
     pub(super) math_delim: bool,
+    pub(super) syntax_delim: bool,
     pub(super) kbd: bool,
     pub(super) kbd_delim: bool,
     pub(super) highlight: bool,
@@ -380,6 +381,17 @@ impl Element for TextBlockElement {
                         } else if sp.math_delim {
                             Hsla {
                                 a: if dimmed { 0.14 } else { 0.36 },
+                                ..rgb(p.accent).into()
+                            }
+                        } else if sp.syntax_delim {
+                            Hsla {
+                                a: if dimmed {
+                                    0.14
+                                } else if p.dark {
+                                    0.58
+                                } else {
+                                    0.46
+                                },
                                 ..rgb(p.accent).into()
                             }
                         } else if sp.math || sp.link {
@@ -991,21 +1003,37 @@ impl Element for TextBlockElement {
                 let seg_text = &self.text[seg.byte_range.clone()];
                 let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
                 let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
-                let a = seg
-                    .shape
-                    .position_for_index(u16_to_byte(seg_text, s_u16), self.line_height)
-                    .unwrap_or_default();
-                let b = seg
-                    .shape
-                    .position_for_index(u16_to_byte(seg_text, e_u16), self.line_height)
-                    .unwrap_or_default();
-                window.paint_quad(fill(
-                    Bounds::new(
-                        seg.origin + point(a.x, a.y + self.line_height - px(2.)),
-                        size((b.x - a.x).max(px(4.)), px(1.5)),
-                    ),
-                    rgb(p.accent),
-                ));
+                let a = caret_position_for_index(
+                    &seg.shape,
+                    u16_to_byte(seg_text, s_u16),
+                    self.line_height,
+                    true,
+                );
+                let b = caret_position_for_index(
+                    &seg.shape,
+                    u16_to_byte(seg_text, e_u16),
+                    self.line_height,
+                    false,
+                );
+                let lh = f32::from(self.line_height).max(1.0);
+                let start_row = (f32::from(a.y) / lh).round().max(0.0) as usize;
+                let end_row = (f32::from(b.y) / lh).round().max(0.0) as usize;
+                for row in start_row..=end_row {
+                    let y = self.line_height * (row as f32);
+                    let x = if row == start_row { a.x } else { px(0.) };
+                    let right = if row == end_row {
+                        b.x
+                    } else {
+                        seg.shape.width().max(px(4.))
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            seg.origin + point(x, y + self.line_height - px(2.)),
+                            size((right - x).max(px(4.)), px(1.5)),
+                        ),
+                        rgb(p.accent),
+                    ));
+                }
             }
         }
 

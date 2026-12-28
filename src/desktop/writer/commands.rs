@@ -514,9 +514,9 @@ impl Writer {
         self.selected_image = None;
         self.table_multi_select = None;
         if self.uses_prose_canvas() {
+            let prev_rev = self.prose.committed_revision();
             self.prose.select_all();
-            self.prose_overlay_dirty = true;
-            self.changed(window, cx);
+            self.finish_prose_navigation(prev_rev, window, cx);
             self.reveal = false;
             return;
         }
@@ -714,6 +714,9 @@ impl Writer {
             let text = self.prose.selected_markdown();
             if text.is_empty() {
                 // VS Code / Typora ergonomics: Copy or Cut with empty selection targets the active block.
+                let prev_rev = self.prose.committed_revision();
+                let collapsed = self.prose.commit_inline_reveal();
+                let mut mutated = false;
                 if let Some(pos) = self.prose.active_top_block_pos()
                     && let Some(md) = self.prose.block_markdown_at(pos)
                     && !md.is_empty()
@@ -721,7 +724,11 @@ impl Writer {
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
                     if cut && !self.read_only && self.prose.delete_block_at(pos) {
                         self.after_prose_edit(window, cx);
+                        mutated = true;
                     }
+                }
+                if !mutated && (collapsed || self.prose.committed_revision() != prev_rev) {
+                    self.finish_prose_navigation(prev_rev, window, cx);
                 }
                 return;
             }
@@ -773,7 +780,11 @@ impl Writer {
     }
 
     /// Copy selection (or active block/line when empty) as plain text with Markdown syntax stripped.
-    pub(in crate::desktop) fn copy_plain_text(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn copy_plain_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.uses_prose_canvas() {
             if let Some(img_pos) = self.selected_image {
                 if let Some(text) = self.prose.block_plain_text_at(img_pos) {
@@ -795,10 +806,15 @@ impl Writer {
             }
             let text = self.prose.selected_text();
             if text.is_empty() {
+                let prev_rev = self.prose.committed_revision();
+                let collapsed = self.prose.commit_inline_reveal();
                 if let Some(pos) = self.prose.active_top_block_pos()
                     && let Some(plain) = self.prose.block_plain_text_at(pos)
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(plain));
+                }
+                if collapsed || self.prose.committed_revision() != prev_rev {
+                    self.finish_prose_navigation(prev_rev, window, cx);
                 }
                 return;
             }

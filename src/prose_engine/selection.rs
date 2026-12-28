@@ -25,16 +25,42 @@ impl ProseEngine {
         self.apply(tr)
     }
 
+    /// Set a text selection between two ProseMirror document positions without
+    /// opening a new inline source reveal (still collapsing any existing reveal
+    /// if the new selection moves outside it). Used for direct trigger clicks
+    /// (e.g. clicking a drawer or term link to open it rather than edit its syntax).
+    pub fn set_text_selection_no_reveal(&mut self, anchor: usize, head: usize) -> bool {
+        let had_reveal = self.has_inline_reveal();
+        let (a, h) = self.commit_inline_reveal_if_outside(anchor, head);
+        let (a, h) = if had_reveal {
+            (a, h)
+        } else {
+            self.try_commit_auto_pair_on_leave(a, h).unwrap_or((a, h))
+        };
+        self.set_text_selection_raw(a, h)
+    }
+
     /// Set a text selection between two ProseMirror document positions.
     /// Keeps character-level [`TextSelection`] even across table cells so
     /// dragging across cells highlights exact text rather than whole cell blocks.
     /// Automatically commits any enclosing non-empty auto-paired inline Markdown
-    /// span when the selection leaves it (key- and mouse-independent).
+    /// span when the selection leaves it (key- and mouse-independent), and
+    /// synchronizes Typora-style inline source reveal when enabled.
     pub fn set_text_selection(&mut self, anchor: usize, head: usize) -> bool {
-        let (a, h) = self
-            .try_commit_auto_pair_on_leave(anchor, head)
-            .unwrap_or((anchor, head));
-        self.set_text_selection_raw(a, h)
+        let prev_head = self.state.selection().head();
+        let had_reveal = self.has_inline_reveal();
+        let (a, h) = self.commit_inline_reveal_if_outside(anchor, head);
+        let (a, h) = if had_reveal {
+            (a, h)
+        } else {
+            self.try_commit_auto_pair_on_leave(a, h).unwrap_or((a, h))
+        };
+        let ok = self.set_text_selection_raw(a, h);
+        if ok && a == h && self.inline_reveal_enabled && self.inline_reveal.is_none() {
+            let prev_for_reveal = if had_reveal { None } else { Some(prev_head) };
+            let _ = self.try_open_inline_reveal_at(h, prev_for_reveal);
+        }
+        ok
     }
 
     /// Whether the current selection is a non-empty [`TextSelection`] spanning
@@ -162,6 +188,7 @@ impl ProseEngine {
     }
 
     pub fn select_all(&mut self) -> bool {
+        self.commit_inline_reveal();
         let mut tr = self.state.tr();
         tr.set_selection(AllSelection::new(self.state.doc()).into());
         self.apply(tr)
@@ -177,10 +204,13 @@ impl ProseEngine {
     /// as a [`CellSelection`], preserving `anchor_row` for subsequent Shift+Clicks.
     pub fn select_table_row_range(
         &mut self,
-        table_pos: usize,
+        mut table_pos: usize,
         anchor_row: usize,
         head_row: usize,
     ) -> bool {
+        let mut pos_arr = [table_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        table_pos = pos_arr[0];
         let doc = self.state.doc().clone();
         let Some(table) = doc.node_at(table_pos) else {
             return false;
@@ -225,10 +255,13 @@ impl ProseEngine {
     /// as a [`CellSelection`], preserving `anchor_col` for subsequent Shift+Clicks.
     pub fn select_table_col_range(
         &mut self,
-        table_pos: usize,
+        mut table_pos: usize,
         anchor_col: usize,
         head_col: usize,
     ) -> bool {
+        let mut pos_arr = [table_pos];
+        self.commit_inline_reveal_mapping(&mut pos_arr);
+        table_pos = pos_arr[0];
         let doc = self.state.doc().clone();
         let Some(table) = doc.node_at(table_pos) else {
             return false;
@@ -324,6 +357,7 @@ impl ProseEngine {
     /// 2. Second press (or when the current block is already fully selected or
     ///    empty) selects the entire document (`AllSelection`).
     pub fn select_all_progressive(&mut self) -> bool {
+        self.commit_inline_reveal();
         let sel = self.state.selection();
         if let Ok(rpos) = self.state.doc().resolve(sel.head()) {
             let parent = rpos.parent();
@@ -367,7 +401,11 @@ impl ProseEngine {
     /// Move caret one Unicode grapheme left or right across textblocks.
     pub fn move_horizontal(&mut self, forward: bool, extend: bool) -> bool {
         self.cancel_preedit();
-        if forward && !extend && (self.try_commit_auto_pair_on_step_out() || self.try_exit_mark()) {
+        if forward
+            && !extend
+            && !self.has_inline_reveal()
+            && (self.try_commit_auto_pair_on_step_out() || self.try_exit_mark())
+        {
             return true;
         }
         let doc = self.state.doc();
@@ -379,6 +417,9 @@ impl ProseEngine {
         }
         let head = sel.head();
         let anchor = sel.anchor();
+        if !extend && self.at_inline_reveal_edge(head, forward) {
+            return self.commit_inline_reveal();
+        }
         let next = if forward {
             self.next_caret_pos(head, max)
         } else {
@@ -537,6 +578,7 @@ impl ProseEngine {
 
     /// Delete the leading `/query` inside the current paragraph before applying a slash block command.
     pub fn delete_slash_prefix(&mut self) -> bool {
+        self.commit_inline_reveal();
         let sel = self.state.selection();
         if !sel.empty() {
             return false;
@@ -840,11 +882,22 @@ impl ProseEngine {
             return false;
         }
         self.cancel_preedit();
+        let mapped_ranges: Vec<std::ops::Range<usize>> = if self.has_inline_reveal() {
+            let mut flat = Vec::with_capacity(ranges.len() * 2);
+            for r in ranges {
+                flat.push(r.start);
+                flat.push(r.end);
+            }
+            self.commit_inline_reveal_mapping(&mut flat);
+            flat.as_chunks::<2>().0.iter().map(|&[a, b]| a..b).collect()
+        } else {
+            ranges.to_vec()
+        };
         self.close_history();
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);
         let mut last_end = None;
-        for range in ranges.iter().rev() {
+        for range in mapped_ranges.iter().rev() {
             let doc_size = tr.doc().content().size();
             let lo = range.start.min(doc_size);
             let hi = range.end.min(doc_size);

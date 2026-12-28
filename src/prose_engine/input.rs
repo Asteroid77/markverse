@@ -13,6 +13,9 @@ impl ProseEngine {
     /// Dispatch a ProseMirror key event (e.g. `KeyEvent::new("Enter")`, `Shift+Tab`, etc.).
     pub fn handle_key_event(&mut self, event: &KeyEvent) -> bool {
         self.cancel_preedit();
+        if self.has_inline_reveal() {
+            self.commit_inline_reveal();
+        }
         if event.key == "Enter"
             && !event.shift
             && !event.ctrl
@@ -131,6 +134,15 @@ impl ProseEngine {
             return false;
         }
         self.cancel_preedit();
+        if self.has_inline_reveal() {
+            if !text.contains(['\r', '\n'])
+                && self.selection_inside_inline_reveal()
+                && !self.should_commit_reveal_before_insert(text)
+            {
+                return self.reveal_insert_text(text);
+            }
+            self.commit_inline_reveal();
+        }
         if self.last_op_was_delete {
             self.close_history();
             self.last_op_was_delete = false;
@@ -208,25 +220,29 @@ impl ProseEngine {
             );
             tr.remove_stored_mark_type(&raw_ty);
         }
-        // Pressing Space right at the closing edge of an inline `code` pill
-        // (left is `code`, right is not `code`, e.g. `` `121`|12121 ``) should
-        // insert the space outside the pill instead of stretching it with trailing spaces.
-        if text == " "
-            && from == to
-            && self.state.stored_marks().is_none()
-            && !self.in_code_block()
-            && let Ok(rpos) = self.state.doc().resolve(from)
-            && rpos.parent().inline_content()
-            && let Some(code_ty) = self.state.schema().mark_type("code")
-        {
-            let left_has_code = rpos
-                .node_before()
-                .is_some_and(|n| code_ty.is_in_set(n.marks()).is_some());
-            let right_has_code = rpos
-                .node_after()
-                .is_some_and(|n| code_ty.is_in_set(n.marks()).is_some());
-            if left_has_code && !right_has_code {
-                tr.remove_stored_mark_type(&code_ty);
+        // At the closing edge of a closed inline style block, do not inherit ended marks:
+        // - In inline-reveal mode, strip ANY revealable mark that ended before the caret
+        //   (preserving outer marks that continue onto `node_after` and explicit `Ctrl+B` toggles).
+        // - Otherwise, preserve upstream's Space-exits-code-pill guard.
+        if from == to {
+            if self.inline_reveal_enabled {
+                self.strip_ended_revealable_marks_at_boundary(from, &mut tr);
+            } else if text == " "
+                && self.state.stored_marks().is_none()
+                && !self.in_code_block()
+                && let Ok(rpos) = self.state.doc().resolve(from)
+                && rpos.parent().inline_content()
+                && let Some(code_ty) = self.state.schema().mark_type("code")
+            {
+                let left_has_code = rpos
+                    .node_before()
+                    .is_some_and(|n| code_ty.is_in_set(n.marks()).is_some());
+                let right_has_code = rpos
+                    .node_after()
+                    .is_some_and(|n| code_ty.is_in_set(n.marks()).is_some());
+                if left_has_code && !right_has_code {
+                    tr.remove_stored_mark_type(&code_ty);
+                }
             }
         }
         // When replacing a non-empty selection that lies completely inside a single link
@@ -264,6 +280,13 @@ impl ProseEngine {
     /// Delete the current selection (for cut).
     pub fn delete_selection(&mut self) -> bool {
         self.cancel_preedit();
+        if self.has_inline_reveal() {
+            let sel = self.state.selection();
+            if !sel.empty() && self.selection_inside_inline_reveal() {
+                return self.reveal_delete_range(sel.from(), sel.to());
+            }
+            self.commit_inline_reveal();
+        }
         if self.is_cross_cell_text_selection() {
             return self.delete_cross_cell_text_selection(None);
         }
@@ -526,6 +549,20 @@ impl ProseEngine {
     ///    character deletion to the host view).
     pub fn delete_backward(&mut self) -> bool {
         self.cancel_preedit();
+        if self.has_inline_reveal() {
+            let sel = self.state.selection();
+            if !sel.empty() && self.selection_inside_inline_reveal() {
+                return self.reveal_delete_range(sel.from(), sel.to());
+            }
+            if sel.empty() && self.selection_inside_inline_reveal() {
+                let head = sel.head();
+                let prev = self.prev_caret_pos(head);
+                if prev < head && self.reveal_delete_range(prev, head) {
+                    return true;
+                }
+            }
+            self.commit_inline_reveal();
+        }
         if !self.last_op_was_delete {
             self.close_history();
             self.last_op_was_delete = true;
@@ -631,6 +668,21 @@ impl ProseEngine {
     ///    Unicode grapheme cluster forward.
     pub fn delete_forward(&mut self) -> bool {
         self.cancel_preedit();
+        if self.has_inline_reveal() {
+            let sel = self.state.selection();
+            if !sel.empty() && self.selection_inside_inline_reveal() {
+                return self.reveal_delete_range(sel.from(), sel.to());
+            }
+            if sel.empty() && self.selection_inside_inline_reveal() {
+                let head = sel.head();
+                let max = self.state.doc().content().size();
+                let next = self.next_caret_pos(head, max);
+                if next > head && self.reveal_delete_range(head, next) {
+                    return true;
+                }
+            }
+            self.commit_inline_reveal();
+        }
         if !self.last_op_was_delete {
             self.close_history();
             self.last_op_was_delete = true;
@@ -859,6 +911,7 @@ impl ProseEngine {
     /// fence. If the caret is already at the line edge, delegates to backward/forward delete.
     pub fn delete_to_line_edge(&mut self, forward: bool) -> bool {
         self.cancel_preedit();
+        self.commit_inline_reveal();
         let sel = self.state.selection();
         if !sel.empty() {
             return self.delete_selection();

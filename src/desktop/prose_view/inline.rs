@@ -47,6 +47,7 @@ pub(super) fn collect_inline_spans_with_glossary(
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 kbd: false,
                 kbd_delim: false,
                 highlight: false,
@@ -147,6 +148,7 @@ pub(super) fn collect_inline_spans_with_glossary(
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 kbd: false,
                 kbd_delim: false,
                 highlight: false,
@@ -255,6 +257,153 @@ fn apply_inline_kbd_spans(text: &str, spans: &mut Vec<StyledSpan>) {
                 sp.kbd = true;
                 sp.kbd_delim = false;
                 break;
+            }
+        }
+        out.push(sp);
+    }
+    *spans = out;
+}
+
+/// Map a ProseMirror offset relative to `node`'s content start into a UTF-8 byte offset
+/// inside the flattened `text` produced by `collect_inline_spans_with_glossary` (handling
+/// non-text inline atoms such as inline images and optional trimmed leading prefix bytes).
+fn pm_offset_to_rendered_byte(
+    node: &Node,
+    text: &str,
+    hide_prefix_bytes: usize,
+    rel_pm: usize,
+) -> usize {
+    if hide_prefix_bytes == 0 && node.content().size() == crate::rich_editor::model::utf16_len(text)
+    {
+        return super::layout::u16_to_byte(text, rel_pm).min(text.len());
+    }
+    let mut pm_off = 0usize;
+    let mut raw_byte = 0usize;
+    for i in 0..node.child_count() {
+        let child = node.child(i);
+        let sz = child.node_size();
+        if let Some(s) = child.text() {
+            if rel_pm <= pm_off + sz {
+                let inside_u16 = rel_pm.saturating_sub(pm_off);
+                let b = raw_byte + super::layout::u16_to_byte(s, inside_u16);
+                return b.saturating_sub(hide_prefix_bytes).min(text.len());
+            }
+            raw_byte += s.len();
+        } else if child.ty().name() == "hardBreak" {
+            if rel_pm <= pm_off {
+                return raw_byte.saturating_sub(hide_prefix_bytes).min(text.len());
+            }
+            raw_byte += 1;
+            if rel_pm <= pm_off + sz {
+                return raw_byte.saturating_sub(hide_prefix_bytes).min(text.len());
+            }
+        } else if rel_pm <= pm_off + sz {
+            return raw_byte.saturating_sub(hide_prefix_bytes).min(text.len());
+        }
+        pm_off += sz;
+    }
+    raw_byte.saturating_sub(hide_prefix_bytes).min(text.len())
+}
+
+/// Overlay subtle syntax-delimiter and inner-body hints onto `spans` when an
+/// active Typora-style inline source reveal intersects this textblock.
+pub(super) fn apply_inline_reveal_spans(
+    node: &Node,
+    text: &str,
+    spans: &mut Vec<StyledSpan>,
+    raw_content_start: usize,
+    hide_prefix_bytes: usize,
+    reveal: &crate::prose_engine::InlineRevealHighlight,
+) {
+    let raw_content_end = raw_content_start + node.content().size();
+    if reveal.range.end <= raw_content_start
+        || reveal.range.start >= raw_content_end
+        || text.is_empty()
+    {
+        return;
+    }
+    let to_byte = |doc_pos: usize| -> usize {
+        let rel_pm = doc_pos.clamp(raw_content_start, raw_content_end) - raw_content_start;
+        pm_offset_to_rendered_byte(node, text, hide_prefix_bytes, rel_pm)
+    };
+    let rev_s = to_byte(reveal.range.start);
+    let rev_e = to_byte(reveal.range.end);
+    if rev_s >= rev_e {
+        return;
+    }
+    let body_bytes = reveal
+        .body_range
+        .as_ref()
+        .map(|r| (to_byte(r.start), to_byte(r.end)))
+        .filter(|(s, e)| s < e);
+    let delim_bytes: Vec<(usize, usize)> = reveal
+        .delims
+        .iter()
+        .map(|r| (to_byte(r.start), to_byte(r.end)))
+        .filter(|(s, e)| s < e)
+        .collect();
+
+    let mut ranges: Vec<(usize, usize, StyledSpan)> = Vec::with_capacity(spans.len());
+    let mut off = 0usize;
+    for sp in spans.iter() {
+        let end = (off + sp.len).min(text.len());
+        ranges.push((off, end, sp.clone()));
+        off = end;
+    }
+
+    let mut cuts: Vec<usize> = Vec::with_capacity(ranges.len() * 2 + delim_bytes.len() * 2 + 4);
+    for (s, e, _) in &ranges {
+        cuts.push(*s);
+        cuts.push(*e);
+    }
+    cuts.push(rev_s);
+    cuts.push(rev_e);
+    if let Some((bs, be)) = body_bytes {
+        cuts.push(bs);
+        cuts.push(be);
+    }
+    for &(ds, de) in &delim_bytes {
+        cuts.push(ds);
+        cuts.push(de);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let hint = reveal.body_hint;
+    let mut out: Vec<StyledSpan> = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let seg_s = pair[0];
+        let seg_e = pair[1];
+        if seg_s >= seg_e {
+            continue;
+        }
+        let Some((_, _, base)) = ranges.iter().find(|(s, e, _)| seg_s >= *s && seg_e <= *e) else {
+            continue;
+        };
+        let mut sp = base.clone();
+        sp.len = seg_e - seg_s;
+        if seg_s >= rev_s && seg_e <= rev_e {
+            sp.term = None;
+            let is_delim = delim_bytes
+                .iter()
+                .any(|&(ds, de)| seg_s >= ds && seg_e <= de);
+            if is_delim {
+                sp.syntax_delim = true;
+                sp.bold = false;
+                sp.italic = false;
+                sp.strike = false;
+                sp.underline = false;
+                sp.code = false;
+                sp.highlight = false;
+                sp.link = false;
+            } else if body_bytes.is_some_and(|(bs, be)| seg_s >= bs && seg_e <= be) {
+                sp.bold |= hint.bold;
+                sp.italic |= hint.italic;
+                sp.strike |= hint.strike;
+                sp.underline |= hint.underline;
+                sp.code |= hint.code;
+                sp.highlight |= hint.highlight;
+                sp.link |= hint.link;
             }
         }
         out.push(sp);
@@ -607,10 +756,8 @@ pub(super) fn render_inline_math_paragraph(
                     }
                 } else if selected {
                     p.selection_bg()
-                } else if p.dark {
-                    rgb(p.rail).into()
                 } else {
-                    rgb(0xf6f8fa).into()
+                    rgb(p.rail).into()
                 };
                 let keycap = div()
                     .flex_shrink_0()
@@ -667,19 +814,38 @@ pub(super) fn render_inline_math_paragraph(
                         None
                     }
                 })
-        } else if sp.term.is_some() {
+        } else if let Some(term_kind) = sp.term {
             let pm_pos = content_start + slice_u16_start;
-            crate::desktop::ext::host::resolve_term_at_pos(
-                &writer.prose,
-                pm_pos,
-                &writer.ext_glossary,
-                writer.ext_auto_highlight_glossary,
-            )
-            .map(|(resolved, prose_range)| {
+            let resolved_pair = match term_kind {
+                crate::desktop::ext::TermSpanKind::AutoMatched => {
+                    writer.ext_glossary.lookup(slice).map(|entry| {
+                        (
+                            markverse_ext_knowledge::glossary::ResolvedTerm {
+                                term: entry.term.clone(),
+                                definition: Some(entry.definition.clone()),
+                                scope: entry.scope,
+                                explicit: false,
+                            },
+                            pm_pos..(content_start + u16_off),
+                        )
+                    })
+                }
+                crate::desktop::ext::TermSpanKind::ExplicitResolved
+                | crate::desktop::ext::TermSpanKind::ExplicitUnresolved => writer
+                    .prose
+                    .link_info_at(pm_pos)
+                    .and_then(|(s, e, label, href)| {
+                        writer
+                            .ext_glossary
+                            .resolve_explicit(&label, &href)
+                            .map(|r| (r, s..e))
+                    }),
+            };
+            resolved_pair.map(|(resolved, prose_range)| {
                 let hover_key = format!("{}:{:?}", resolved.term, resolved.definition);
                 InlineMathTokenAction::Term {
                     resolved,
-                    prose_range,
+                    prose_range: Some(prose_range),
                     hover_key,
                 }
             })
@@ -829,11 +995,11 @@ pub(super) fn render_inline_math_paragraph(
                                 .on_click(cx.listener(move |s, _, w, c| {
                                     c.stop_propagation();
                                     s.prose_overlay_dirty = true;
+                                    s.changed(w, c);
                                     c.emit(Changed::OpenDrawerLink {
                                         id: drawer_id.clone(),
                                         title: drawer_title.clone(),
                                     });
-                                    s.changed(w, c);
                                 }))
                                 .child(tok.to_owned())
                                 .into_any_element()
@@ -860,12 +1026,14 @@ pub(super) fn render_inline_math_paragraph(
                                     cx.listener(move |s, ev: &MouseDownEvent, w, c| {
                                         c.stop_propagation();
                                         s.prose_overlay_dirty = true;
+                                        // Call `changed` before emitting `ClickTerm` so `Changed::Text`
+                                        // clears any prior popover instead of wiping the newly pinned one.
+                                        s.changed(w, c);
                                         c.emit(Changed::ClickTerm(crate::desktop::ext::TermHit {
                                             resolved: click_resolved.clone(),
                                             prose_range: click_range.clone(),
                                             anchor: ev.position,
                                         }));
-                                        s.changed(w, c);
                                     }),
                                 )
                                 .on_mouse_move(cx.listener(move |s, ev: &MouseMoveEvent, _, c| {
@@ -1235,6 +1403,7 @@ pub(super) fn collect_code_spans(
             code: false,
             math: false,
             math_delim: false,
+            syntax_delim: false,
             kbd: false,
             kbd_delim: false,
             highlight: false,
@@ -1257,6 +1426,7 @@ pub(super) fn collect_code_spans(
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 kbd: false,
                 kbd_delim: false,
                 highlight: false,
@@ -1276,6 +1446,7 @@ pub(super) fn collect_code_spans(
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 kbd: false,
                 kbd_delim: false,
                 highlight: false,
@@ -1297,6 +1468,7 @@ pub(super) fn collect_code_spans(
             code: false,
             math: false,
             math_delim: false,
+            syntax_delim: false,
             kbd: false,
             kbd_delim: false,
             highlight: false,

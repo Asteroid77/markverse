@@ -1786,7 +1786,7 @@ impl Workbench {
                 super::register_workbench_window(w.window_handle(), c.weak_entity());
                 s.prune_missing_recent(c);
                 s.prune_missing_recent_folders(c);
-                s.ext_reload_from_disk_if_idle(c);
+                s.ext_reload_from_disk_if_idle(w, c);
             } else if s.prefs.autosave_on_blur && !s.ephemeral {
                 s.autosave_dirty_tabs(w, c);
             }

@@ -29,7 +29,10 @@ pub(in crate::desktop) fn render_chart_card(
     let is_selected =
         !writer.read_only && delete_pos.is_some() && writer.selected_image == delete_pos;
     let sel = writer.prose.selection();
-    let in_range_selection = !sel.empty() && sel.from() <= node_pos && node_pos < sel.to();
+    let in_range_selection = writer
+        .prose
+        .is_block_selected(delete_pos.unwrap_or(node_pos))
+        || (!sel.empty() && sel.from() <= node_pos && node_pos < sel.to());
     let highlighted = is_selected || in_range_selection;
 
     let prose = writer.prose_size;
@@ -230,9 +233,13 @@ pub(in crate::desktop) fn render_chart_card(
     let html_for_btn = chart.html_path.clone();
     let id_for_edit = chart.meta.id.clone();
 
-    let card_bg = Hsla {
-        a: if p.dark { 0.56 } else { 0.72 },
-        ..rgb(p.rail).into()
+    let card_bg = if in_range_selection {
+        p.selection_bg()
+    } else {
+        Hsla {
+            a: if p.dark { 0.56 } else { 0.72 },
+            ..rgb(p.rail).into()
+        }
     };
     let card_hover_bg = Hsla {
         a: if p.dark { 0.78 } else { 0.96 },
