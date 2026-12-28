@@ -21,6 +21,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 /// Convert a MarkVerse [`Palette`] into a [`MarkmapPalette`].
@@ -275,6 +276,25 @@ pub(super) enum MarkmapEvent {
     ExportPng(String),
 }
 
+/// Smooth layout transition animation (nodes glide + newly expanded branches bloom from parent).
+struct LayoutAnim {
+    started_at: Instant,
+    duration: Duration,
+    from_nodes: HashMap<u64, (f32, f32)>,
+    from_dots: HashMap<u64, (f32, f32)>,
+    bloom_origin: Option<(f32, f32)>,
+}
+
+/// Smooth camera transition animation for zoom buttons, Fit, depth switches, and layout toggles.
+struct CameraAnim {
+    started_at: Instant,
+    duration: Duration,
+    from_zoom: f32,
+    to_zoom: f32,
+    from_pan: (f32, f32),
+    to_pan: (f32, f32),
+}
+
 /// Native GPUI interactive whole-document Mindmap canvas.
 pub(super) struct MarkmapView {
     pub palette: Palette,
@@ -293,6 +313,8 @@ pub(super) struct MarkmapView {
     node_offsets: HashMap<u64, (f32, f32)>,
     /// Active node drag: `(node_id, mouse_start, initial_offset)`.
     dragging_node: Option<(u64, Point<Pixels>, (f32, f32))>,
+    layout_anim: Option<LayoutAnim>,
+    camera_anim: Option<CameraAnim>,
     needs_fit: bool,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     selected_node: Option<u64>,
@@ -319,6 +341,8 @@ impl MarkmapView {
             dragging: None,
             node_offsets: HashMap::new(),
             dragging_node: None,
+            layout_anim: None,
+            camera_anim: None,
             needs_fit: true,
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             selected_node: None,
@@ -355,7 +379,101 @@ impl MarkmapView {
         self.layout = layout_markmap(&tree, &self.collapsed, self.layout_mode, self.max_depth);
     }
 
-    fn fit_to_viewport(&mut self) {
+    fn snapshot_visual_positions(
+        &self,
+        pan_shift_layout: (f32, f32),
+        bloom_origin: Option<(f32, f32)>,
+    ) -> LayoutAnim {
+        let (cur, _, _) = self.compute_animated_layout();
+        let (sx, sy) = pan_shift_layout;
+        let from_nodes = cur
+            .nodes
+            .iter()
+            .map(|n| (n.id, (n.x + sx, n.y + sy)))
+            .collect();
+        let from_dots = cur
+            .nodes
+            .iter()
+            .filter_map(|n| n.fold_dot.map(|(fx, fy)| (n.id, (fx + sx, fy + sy))))
+            .collect();
+        LayoutAnim {
+            started_at: Instant::now(),
+            duration: Duration::from_millis(240),
+            from_nodes,
+            from_dots,
+            bloom_origin: bloom_origin.map(|(bx, by)| (bx + sx, by + sy)),
+        }
+    }
+
+    /// Compute the currently interpolated layout, per-node opacities, and whether animation is active.
+    fn compute_animated_layout(&self) -> (MarkmapLayout, HashMap<u64, f32>, bool) {
+        let mut target = self.layout.with_node_offsets(&self.node_offsets);
+        let Some(anim) = &self.layout_anim else {
+            return (target, HashMap::new(), false);
+        };
+        let elapsed = anim.started_at.elapsed().as_secs_f32();
+        let dur = anim.duration.as_secs_f32().max(0.001);
+        let raw_t = (elapsed / dur).clamp(0.0, 1.0);
+        if raw_t >= 1.0 {
+            return (target, HashMap::new(), false);
+        }
+        // Quartic ease-out matching Writer's smooth navigation curve.
+        let ease = 1.0 - (1.0 - raw_t).powi(4);
+        let fade_in = (raw_t * 1.55).clamp(0.0, 1.0);
+
+        let id_to_parent: HashMap<u64, Option<u64>> =
+            target.nodes.iter().map(|n| (n.id, n.parent_id)).collect();
+        let mut opacities = HashMap::new();
+
+        for n in &mut target.nodes {
+            if let Some(&(fx, fy)) = anim.from_nodes.get(&n.id) {
+                n.x = fx + (n.x - fx) * ease;
+                n.y = fy + (n.y - fy) * ease;
+                if let Some((tx, ty)) = n.fold_dot {
+                    let (dfx, dfy) = anim
+                        .from_dots
+                        .get(&n.id)
+                        .copied()
+                        .unwrap_or((tx - (n.x - fx), ty - (n.y - fy)));
+                    n.fold_dot = Some((dfx + (tx - dfx) * ease, dfy + (ty - dfy) * ease));
+                }
+            } else {
+                // Newly revealed node: bloom smoothly outward from nearest previously-visible ancestor.
+                let mut origin = anim.bloom_origin;
+                let mut cur = n.parent_id;
+                let mut guard = 0usize;
+                while let Some(pid) = cur {
+                    if guard > 64 {
+                        break;
+                    }
+                    guard += 1;
+                    if let Some(&pos) = anim.from_nodes.get(&pid) {
+                        origin = Some(pos);
+                        break;
+                    }
+                    cur = id_to_parent.get(&pid).copied().flatten();
+                }
+                if let Some((ox, oy)) = origin {
+                    let dx = (ox - n.x) * (1.0 - ease);
+                    let dy = (oy - n.y) * (1.0 - ease);
+                    n.x += dx;
+                    n.y += dy;
+                    if let Some((ref mut dfx, ref mut dfy)) = n.fold_dot {
+                        *dfx += dx;
+                        *dfy += dy;
+                    }
+                }
+                opacities.insert(n.id, fade_in);
+            }
+        }
+        target.recompute_edges();
+        (target, opacities, true)
+    }
+
+    fn fit_to_viewport(&mut self, animated: bool) {
+        let had_offsets = !self.node_offsets.is_empty();
+        let prev_anim =
+            (animated && had_offsets).then(|| self.snapshot_visual_positions((0.0, 0.0), None));
         self.node_offsets.clear();
         let vp = self.viewport_bounds.get();
         let vw = f32::from(vp.size.width);
@@ -366,36 +484,78 @@ impl MarkmapView {
         let fit_z = ((vw - 72.0) / self.layout.width)
             .min((vh - 110.0) / self.layout.height)
             .clamp(0.30, 1.15);
-        self.zoom = fit_z;
         let scaled_w = self.layout.width * fit_z;
         let scaled_h = self.layout.height * fit_z;
-        self.pan = point(px((vw - scaled_w) * 0.5), px((vh - scaled_h) * 0.5));
+        let target_pan = ((vw - scaled_w) * 0.5, (vh - scaled_h) * 0.5);
+        if animated {
+            self.camera_anim = Some(CameraAnim {
+                started_at: Instant::now(),
+                duration: Duration::from_millis(220),
+                from_zoom: self.zoom,
+                to_zoom: fit_z,
+                from_pan: (f32::from(self.pan.x), f32::from(self.pan.y)),
+                to_pan: target_pan,
+            });
+            if let Some(anim) = prev_anim {
+                self.layout_anim = Some(anim);
+            }
+        } else {
+            self.camera_anim = None;
+            self.zoom = fit_z;
+            self.pan = point(px(target_pan.0), px(target_pan.1));
+        }
         self.needs_fit = false;
     }
 
     fn set_zoom_centered(&mut self, next_zoom: f32) {
+        let base_zoom = self
+            .camera_anim
+            .as_ref()
+            .map(|c| c.to_zoom)
+            .unwrap_or(self.zoom);
+        let base_pan = self
+            .camera_anim
+            .as_ref()
+            .map(|c| c.to_pan)
+            .unwrap_or((f32::from(self.pan.x), f32::from(self.pan.y)));
         let clamped = next_zoom.clamp(0.25, 2.50);
         let vp = self.viewport_bounds.get();
         let cx = f32::from(vp.size.width) * 0.5;
         let cy = f32::from(vp.size.height) * 0.5;
-        if cx > 10.0 && cy > 10.0 {
-            let ratio = clamped / self.zoom;
-            let new_px = cx - (cx - f32::from(self.pan.x)) * ratio;
-            let new_py = cy - (cy - f32::from(self.pan.y)) * ratio;
-            self.pan = point(px(new_px), px(new_py));
-        }
-        self.zoom = clamped;
+        let target_pan = if cx > 10.0 && cy > 10.0 {
+            let ratio = clamped / base_zoom;
+            (
+                cx - (cx - base_pan.0) * ratio,
+                cy - (cy - base_pan.1) * ratio,
+            )
+        } else {
+            base_pan
+        };
+        self.camera_anim = Some(CameraAnim {
+            started_at: Instant::now(),
+            duration: Duration::from_millis(160),
+            from_zoom: self.zoom,
+            to_zoom: clamped,
+            from_pan: (f32::from(self.pan.x), f32::from(self.pan.y)),
+            to_pan: target_pan,
+        });
     }
 
     fn toggle_fold(&mut self, node_id: u64) {
-        // Anchor-pin the clicked node's current effective position (including any manual
-        // subtree drag offset) so folding/unfolding never makes the node jump away.
-        let old_effective = self.layout.with_node_offsets(&self.node_offsets);
-        let old_pos = old_effective
+        self.camera_anim = None;
+        // Snapshot the current visual state so siblings glide and expanded children bloom
+        // from their exact on-screen positions with zero jump.
+        let (old_visual, _, _) = self.compute_animated_layout();
+        let old_pos = old_visual
             .nodes
             .iter()
             .find(|n| n.id == node_id)
             .map(|n| (n.x, n.y + n.h * 0.5));
+        let old_box_origin = old_visual
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| (n.x, n.y));
 
         // Clear global depth cap when user manually toggles an individual branch.
         if self.max_depth.is_some() {
@@ -415,32 +575,59 @@ impl MarkmapView {
         self.rebuild_layout();
 
         let new_effective = self.layout.with_node_offsets(&self.node_offsets);
+        let mut pan_shift_layout = (0.0_f32, 0.0_f32);
         if let Some((old_x, old_y)) = old_pos
             && let Some(new_node) = new_effective.nodes.iter().find(|n| n.id == node_id)
         {
             let new_x = new_node.x;
             let new_y = new_node.y + new_node.h * 0.5;
+            let dx_layout = old_x - new_x;
+            let dy_layout = old_y - new_y;
             self.pan = point(
-                self.pan.x + px((old_x - new_x) * self.zoom),
-                self.pan.y + px((old_y - new_y) * self.zoom),
+                self.pan.x + px(dx_layout * self.zoom),
+                self.pan.y + px(dy_layout * self.zoom),
             );
+            // Express previous node positions in the new pan's coordinate space so frame 0
+            // matches the exact previous screen pixels.
+            pan_shift_layout = (-dx_layout, -dy_layout);
         }
+
+        let (sx, sy) = pan_shift_layout;
+        self.layout_anim = Some(LayoutAnim {
+            started_at: Instant::now(),
+            duration: Duration::from_millis(240),
+            from_nodes: old_visual
+                .nodes
+                .iter()
+                .map(|n| (n.id, (n.x + sx, n.y + sy)))
+                .collect(),
+            from_dots: old_visual
+                .nodes
+                .iter()
+                .filter_map(|n| n.fold_dot.map(|(fx, fy)| (n.id, (fx + sx, fy + sy))))
+                .collect(),
+            bloom_origin: old_box_origin.map(|(bx, by)| (bx + sx, by + sy)),
+        });
     }
 
     fn set_depth_limit(&mut self, depth: Option<u8>) {
+        let anim = self.snapshot_visual_positions((0.0, 0.0), None);
         self.max_depth = depth;
         self.collapsed.clear();
         self.rebuild_layout();
-        self.fit_to_viewport();
+        self.fit_to_viewport(true);
+        self.layout_anim = Some(anim);
     }
 
     fn toggle_layout_mode(&mut self) {
+        let anim = self.snapshot_visual_positions((0.0, 0.0), None);
         self.layout_mode = match self.layout_mode {
             MarkmapLayoutMode::Right => MarkmapLayoutMode::Balanced,
             MarkmapLayoutMode::Balanced => MarkmapLayoutMode::Right,
         };
         self.rebuild_layout();
-        self.fit_to_viewport();
+        self.fit_to_viewport(true);
+        self.layout_anim = Some(anim);
     }
 
     fn current_svg(&self) -> String {
@@ -522,10 +709,29 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
 }
 
 impl Render for MarkmapView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.needs_fit && f32::from(self.viewport_bounds.get().size.width) > 80.0 {
-            self.fit_to_viewport();
+            self.fit_to_viewport(false);
         }
+
+        // Advance smooth camera animation if active.
+        let mut animating = false;
+        if let Some(cam) = &self.camera_anim {
+            let elapsed = cam.started_at.elapsed().as_secs_f32();
+            let dur = cam.duration.as_secs_f32().max(0.001);
+            let raw_t = (elapsed / dur).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - raw_t).powi(4);
+            self.zoom = cam.from_zoom + (cam.to_zoom - cam.from_zoom) * ease;
+            let px_x = cam.from_pan.0 + (cam.to_pan.0 - cam.from_pan.0) * ease;
+            let px_y = cam.from_pan.1 + (cam.to_pan.1 - cam.from_pan.1) * ease;
+            self.pan = point(px(px_x), px(px_y));
+            if raw_t < 1.0 {
+                animating = true;
+            } else {
+                self.camera_anim = None;
+            }
+        }
+
         let p = self.palette;
         let fp = p.floating();
         let mp = markmap_palette_from(p);
@@ -533,10 +739,17 @@ impl Render for MarkmapView {
         let is_empty = self.layout.total_nodes <= 1;
 
         let bounds_probe_cell = self.viewport_bounds.clone();
-        let effective_layout = self.layout.with_node_offsets(&self.node_offsets);
+        let (effective_layout, node_opacities, layout_animating) = self.compute_animated_layout();
+        if !layout_animating && self.layout_anim.is_some() {
+            self.layout_anim = None;
+        }
+        if animating || layout_animating {
+            window.request_animation_frame();
+        }
         let edges = effective_layout.edges.clone();
         let zoom = self.zoom;
         let pan = self.pan;
+        let edge_opacities = node_opacities.clone();
 
         // Layer 1: Smooth cubic Bézier connectors painted natively on GPU via PathBuilder.
         let edge_canvas = canvas(
@@ -556,8 +769,9 @@ impl Render for MarkmapView {
                         point(px(ox + e.cx1 * zoom), px(oy + e.cy1 * zoom)),
                     );
                     if let Ok(path) = builder.build() {
+                        let fade = edge_opacities.get(&e.child_id).copied().unwrap_or(1.0);
                         let col = Hsla {
-                            a: 0.82,
+                            a: 0.82 * fade,
                             ..rgb(mp.branch_color(e.branch_idx)).into()
                         };
                         window.paint_path(path, col);
@@ -569,8 +783,10 @@ impl Render for MarkmapView {
         .inset_0();
 
         // Layer 2: Crisp GPUI node cards + interactive fold dots.
+        let dragging_node_id = self.dragging_node.map(|(id, _, _)| id);
         let mut nodes_layer = div().absolute().inset_0();
         for (idx, n) in effective_layout.nodes.iter().enumerate() {
+            let node_opacity = node_opacities.get(&n.id).copied().unwrap_or(1.0);
             nodes_layer = nodes_layer.child(render_node_element(
                 idx,
                 n,
@@ -579,6 +795,8 @@ impl Render for MarkmapView {
                 p,
                 mp,
                 self.selected_node == Some(n.id),
+                dragging_node_id == Some(n.id),
+                node_opacity,
                 cx,
             ));
         }
@@ -626,9 +844,10 @@ impl Render for MarkmapView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, c| {
                     if ev.click_count >= 2 {
-                        this.fit_to_viewport();
+                        this.fit_to_viewport(true);
                         c.notify();
                     } else {
+                        this.camera_anim = None;
                         this.dragging = Some((ev.position, this.pan));
                         this.selected_node = None;
                         c.notify();
@@ -637,11 +856,13 @@ impl Render for MarkmapView {
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, c| {
                 if let Some((node_id, start_pos, (base_dx, base_dy))) = this.dragging_node {
+                    this.layout_anim = None;
                     let dx = base_dx + f32::from(ev.position.x - start_pos.x) / this.zoom;
                     let dy = base_dy + f32::from(ev.position.y - start_pos.y) / this.zoom;
                     this.node_offsets.insert(node_id, (dx, dy));
                     c.notify();
                 } else if let Some((start_pos, start_pan)) = this.dragging {
+                    this.camera_anim = None;
                     this.pan = point(
                         start_pan.x + (ev.position.x - start_pos.x),
                         start_pan.y + (ev.position.y - start_pos.y),
@@ -651,12 +872,17 @@ impl Render for MarkmapView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, c| {
+                    let was_dragging = this.dragging.is_some() || this.dragging_node.is_some();
                     this.dragging = None;
                     this.dragging_node = None;
+                    if was_dragging {
+                        c.notify();
+                    }
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, c| {
+                this.camera_anim = None;
                 let delta = ev.delta.pixel_delta(px(28.));
                 let dy = f32::from(delta.y);
                 if dy.abs() < 0.01 {
@@ -809,7 +1035,12 @@ impl Render for MarkmapView {
                                 .text_color(rgb(fp.muted))
                                 .child(icon("minus").with_size(px(12.)))
                                 .on_click(cx.listener(|this, _, _, c| {
-                                    this.set_zoom_centered(this.zoom - 0.15);
+                                    let base = this
+                                        .camera_anim
+                                        .as_ref()
+                                        .map(|a| a.to_zoom)
+                                        .unwrap_or(this.zoom);
+                                    this.set_zoom_centered(base - 0.15);
                                     c.notify();
                                 })),
                         )
@@ -825,7 +1056,7 @@ impl Render for MarkmapView {
                                 .tooltip(s.fit)
                                 .label(zoom_pct)
                                 .on_click(cx.listener(|this, _, _, c| {
-                                    this.fit_to_viewport();
+                                    this.fit_to_viewport(true);
                                     c.notify();
                                 })),
                         )
@@ -838,7 +1069,12 @@ impl Render for MarkmapView {
                                 .text_color(rgb(fp.muted))
                                 .child(icon("plus").with_size(px(12.)))
                                 .on_click(cx.listener(|this, _, _, c| {
-                                    this.set_zoom_centered(this.zoom + 0.15);
+                                    let base = this
+                                        .camera_anim
+                                        .as_ref()
+                                        .map(|a| a.to_zoom)
+                                        .unwrap_or(this.zoom);
+                                    this.set_zoom_centered(base + 0.15);
                                     c.notify();
                                 })),
                         )
@@ -953,6 +1189,8 @@ fn render_node_element(
     p: Palette,
     mp: MarkmapPalette,
     selected: bool,
+    is_dragging: bool,
+    node_opacity: f32,
     cx: &mut Context<MarkmapView>,
 ) -> AnyElement {
     let branch_col = mp.branch_color(n.branch_idx);
@@ -1022,9 +1260,18 @@ fn render_node_element(
         .rounded(radius)
         .bg(bg_col)
         .border_1()
-        .border_color(if selected { rgb(p.accent) } else { border_col })
-        .cursor_pointer()
-        .hover(move |s| s.border_color(rgb(branch_col)))
+        .border_color(if selected || is_dragging {
+            rgb(branch_col)
+        } else {
+            border_col
+        })
+        .opacity(node_opacity)
+        .when(is_dragging, |d| d.shadow_md().cursor_grabbing())
+        .when(!is_dragging, |d| {
+            d.cursor_pointer()
+                .when(n.depth == 0, |r| r.shadow_sm())
+                .hover(move |s| s.border_color(rgb(branch_col)).shadow_sm())
+        })
         .flex()
         .items_center()
         .gap(px(5.0 * zoom))
@@ -1032,6 +1279,7 @@ fn render_node_element(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, c| {
                 c.stop_propagation();
+                this.camera_anim = None;
                 this.selected_node = Some(node_id);
                 if ev.click_count >= 2 {
                     this.dragging = None;
@@ -1100,9 +1348,11 @@ fn render_node_element(
             .size(px(dot_r * 2.0))
             .rounded_full()
             .cursor_pointer()
+            .opacity(node_opacity)
             .border_1()
             .border_color(rgb(branch_col))
             .bg(rgb(if n.collapsed { branch_col } else { p.paper }))
+            .hover(move |s| s.shadow_sm().bg(rgb(branch_col)))
             .flex()
             .items_center()
             .justify_center()

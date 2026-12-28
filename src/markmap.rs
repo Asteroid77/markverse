@@ -239,12 +239,25 @@ impl MarkmapLayout {
         }
 
         // 3. Recompute side-aware cubic Bézier edges from settled node boxes.
-        for e in &mut out.edges {
+        out.recompute_edges();
+        out
+    }
+
+    /// Recompute all cubic Bézier edge endpoints and control points from current node boxes,
+    /// automatically selecting left/right attachment faces so curves never cut through text.
+    pub fn recompute_edges(&mut self) {
+        let id_to_idx: std::collections::HashMap<u64, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        for e in &mut self.edges {
             if let (Some(&pidx), Some(&cidx)) =
                 (id_to_idx.get(&e.parent_id), id_to_idx.get(&e.child_id))
             {
-                let p = &out.nodes[pidx];
-                let c = &out.nodes[cidx];
+                let p = &self.nodes[pidx];
+                let c = &self.nodes[cidx];
                 let p_mid_x = p.x + p.w * 0.5;
                 let c_mid_x = c.x + c.w * 0.5;
                 let go_right = c_mid_x >= p_mid_x;
@@ -260,7 +273,6 @@ impl MarkmapLayout {
                 e.cy1 = e.y1;
             }
         }
-        out
     }
 }
 
