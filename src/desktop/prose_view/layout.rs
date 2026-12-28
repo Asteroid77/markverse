@@ -319,7 +319,16 @@ impl ProseLayout {
 
     /// Whether `pt` directly lands inside any rendered textblock's bounding box.
     pub fn hit_test_block(&self, pt: Point<Pixels>) -> bool {
-        self.blocks.iter().any(|b| b.bounds.contains(&pt))
+        // Include cell/paragraph padding tolerance so clicking near a block edge or inside
+        // a table cell's padding places the caret on the first click instead of swallowing it.
+        const PAD_X: Pixels = px(16.);
+        const PAD_Y: Pixels = px(8.);
+        self.blocks.iter().any(|b| {
+            pt.x >= b.bounds.origin.x - PAD_X
+                && pt.x <= b.bounds.origin.x + b.bounds.size.width + PAD_X
+                && pt.y >= b.bounds.origin.y - PAD_Y
+                && pt.y <= b.bounds.origin.y + b.bounds.size.height + PAD_Y
+        }) || self.table_at(pt).is_some()
     }
 
     /// Map a window-space pointer coordinate to the nearest ProseMirror UTF-16 position.
