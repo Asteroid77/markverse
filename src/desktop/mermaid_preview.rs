@@ -299,7 +299,10 @@ fn png_dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
     }
 }
 
-fn rasterize_svg_via_gpui_png(svg: &str, matte: Option<u32>) -> Option<(Vec<u8>, f32, f32)> {
+pub(super) fn rasterize_svg_via_gpui_png(
+    svg: &str,
+    matte: Option<u32>,
+) -> Option<(Vec<u8>, f32, f32)> {
     let renderer = gpui_kit::SvgRenderer::new(Arc::new(super::assets::Assets));
     let img = renderer
         .render_single_frame(svg.as_bytes(), PREVIEW_PNG_SCALE)

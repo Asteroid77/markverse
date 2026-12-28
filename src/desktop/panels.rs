@@ -4089,6 +4089,7 @@ impl Workbench {
                 enum LightboxImageCopy {
                     File(std::path::PathBuf),
                     Mermaid(String, super::theme::Palette),
+                    Markmap(String, super::theme::Palette),
                     Math(String, super::theme::Palette),
                 }
                 let (
@@ -4177,6 +4178,50 @@ impl Workbench {
                             source,
                             t.copy,
                             Some(LightboxImageCopy::Mermaid(mermaid_copy, p)),
+                            (!is_read_only).then_some(node_pos),
+                            stage,
+                        )
+                    }
+                    super::writer::LightboxContent::Markmap { source, node_pos } => {
+                        let rendered = super::markmap_view::cached_render_markmap(&source, p);
+                        let stage = if let Some(r) = rendered {
+                            let fit_w = (max_w_f - 56.0).max(240.0);
+                            let fit_h = (max_h_f - 56.0).max(200.0);
+                            let base_scale =
+                                (fit_w / r.width).min(fit_h / r.height).clamp(0.35, 1.15);
+                            let disp_w = (r.width * base_scale * zoom).max(120.0);
+                            let disp_h = (r.height * base_scale * zoom).max(80.0);
+                            div()
+                                .p(px(24.))
+                                .rounded(px(12.))
+                                .bg(rgb(p.paper))
+                                .border_1()
+                                .border_color(rgb(p.edge))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(ImageSource::Image(r.image))
+                                        .w(px(disp_w))
+                                        .h(px(disp_h))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .p(px(24.))
+                                .rounded(px(12.))
+                                .bg(rgb(p.paper))
+                                .text_color(rgb(p.muted))
+                                .child(source.clone())
+                                .into_any_element()
+                        };
+                        let mm_copy = source.clone();
+                        (
+                            "Markmap".to_owned(),
+                            source,
+                            t.copy,
+                            Some(LightboxImageCopy::Markmap(mm_copy, p)),
                             (!is_read_only).then_some(node_pos),
                             stage,
                         )
@@ -4463,6 +4508,14 @@ impl Workbench {
                                                     LightboxImageCopy::Mermaid(src, pal) => {
                                                         super::mermaid_preview::rasterize_mermaid_png(
                                                             &src, pal,
+                                                        )
+                                                    }
+                                                    LightboxImageCopy::Markmap(src, pal) => {
+                                                        super::markmap_view::rasterize_markmap_png(
+                                                            &src,
+                                                            "Markmap",
+                                                            crate::markmap::MarkmapLayoutMode::Right,
+                                                            pal,
                                                         )
                                                     }
                                                     LightboxImageCopy::Math(src, pal) => {

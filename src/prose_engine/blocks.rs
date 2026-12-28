@@ -658,4 +658,22 @@ impl ProseEngine {
         }
         self.apply(tr)
     }
+
+    pub fn insert_markmap_block(&mut self) -> bool {
+        let schema = self.state.schema().clone();
+        let Some(code_ty) = schema.node_type("codeBlock") else {
+            return false;
+        };
+        let sel = self.state.selection();
+        let mut attrs = Attrs::new();
+        attrs.insert("language".into(), Value::String("markmap".into()));
+        let mut tr = self.state.tr();
+        if tr
+            .set_block_type(sel.from(), sel.to(), &code_ty, Some(attrs))
+            .is_err()
+        {
+            return false;
+        }
+        self.apply(tr)
+    }
 }

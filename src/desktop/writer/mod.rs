@@ -111,6 +111,10 @@ pub enum LightboxContent {
         source: String,
         node_pos: usize,
     },
+    Markmap {
+        source: String,
+        node_pos: usize,
+    },
     Math {
         source: String,
         node_pos: usize,

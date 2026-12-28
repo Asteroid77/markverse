@@ -285,6 +285,7 @@ impl Writer {
                     }
                     13 => self.prose.insert_math_block(),
                     14 => self.prose.insert_mermaid_block(),
+                    15 => self.prose.insert_markmap_block(),
                     op if op >= BLOCKS.len() => match op - BLOCKS.len() {
                         0 => self
                             .prose

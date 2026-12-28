@@ -385,6 +385,9 @@ pub struct Workbench {
     pub(in crate::desktop) graph_drawer_resize_hover: bool,
     pub(in crate::desktop) graph_drawer_resize_anchor: Option<(f32, f32)>,
     _graph_sub: Option<Subscription>,
+    pub(in crate::desktop) mindmap_view: Option<Entity<crate::desktop::markmap_view::MarkmapView>>,
+    pub(in crate::desktop) mindmap_open: bool,
+    _mindmap_sub: Option<Subscription>,
     pub(in crate::desktop) ai_chat: crate::ai::ChatConversation,
     pub(in crate::desktop) ai_chat_input: Entity<TextareaState>,
     pub(in crate::desktop) ai_speech: Entity<gpui_kit::component::speech::SpeechState>,
@@ -829,6 +832,240 @@ impl Workbench {
             }
             c.notify();
         }
+    }
+
+    pub(in crate::desktop) fn toggle_mindmap_view(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if self.mindmap_open {
+            self.mindmap_open = false;
+            self.focus_writer(w, c);
+            c.notify();
+            return;
+        }
+        if self.tabs.is_empty() {
+            return;
+        }
+        let p = self.p();
+        let lang = self.prefs.language;
+        if self.mindmap_view.is_none() {
+            let entity = c.new(|_| crate::desktop::markmap_view::MarkmapView::new(p, lang));
+            let sub = c.subscribe_in(&entity, w, |this, _, ev, w, c| {
+                use crate::desktop::markmap_view::MarkmapEvent;
+                match ev {
+                    MarkmapEvent::Close => {
+                        this.mindmap_open = false;
+                        this.focus_writer(w, c);
+                        c.notify();
+                    }
+                    MarkmapEvent::JumpToLine(target_line) => {
+                        this.mindmap_open = false;
+                        this.set_mode(false, false, w, c);
+                        let line_idx = *target_line;
+                        if let Some(writer) = this.active_writer() {
+                            writer.update(c, |wr, cx| {
+                                let src = if wr.has_unsynced_prose() {
+                                    wr.prose.to_markdown()
+                                } else {
+                                    wr.editor.document.source().to_owned()
+                                };
+                                let target_text = src
+                                    .lines()
+                                    .nth(line_idx)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .trim_start_matches('#')
+                                    .trim();
+                                let headings = wr.prose.headings();
+                                if let Some(h) = headings
+                                    .iter()
+                                    .find(|h| !target_text.is_empty() && h.2.trim() == target_text)
+                                {
+                                    wr.jump_to_heading(h.0, w, cx);
+                                } else {
+                                    let mut byte_off = 0usize;
+                                    for (i, l) in src.split('\n').enumerate() {
+                                        if i >= line_idx {
+                                            break;
+                                        }
+                                        byte_off += l.len() + 1;
+                                    }
+                                    let _ = wr.editor.select_native(crate::document::Selection {
+                                        anchor: byte_off.min(src.len()),
+                                        head: byte_off.min(src.len()),
+                                    });
+                                }
+                                wr.focus(w, cx);
+                            });
+                        }
+                        c.notify();
+                    }
+                    MarkmapEvent::CopyPng(svg) => {
+                        let svg = svg.clone();
+                        let bg = this.p().paper;
+                        let worker = c.background_executor().spawn(async move {
+                            crate::desktop::mermaid_preview::rasterize_svg_via_gpui_png(
+                                &svg,
+                                Some(bg),
+                            )
+                            .map(|(png, _, _)| png)
+                        });
+                        c.spawn(async move |weak, c| {
+                            if let Some(png) = worker.await {
+                                let _ = weak.update(c, |s, c| {
+                                    c.write_to_clipboard(ClipboardItem::new_image(
+                                        &gpui_kit::Image::from_bytes(
+                                            gpui_kit::ImageFormat::Png,
+                                            png,
+                                        ),
+                                    ));
+                                    s.notice = Some(crate::i18n::t(s.prefs.language).copied.into());
+                                    c.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    MarkmapEvent::ExportSvg(svg) => {
+                        let svg = svg.clone();
+                        let stem = this
+                            .active_tab()
+                            .map(|t| {
+                                t.path
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&t.name)
+                                    .to_owned()
+                            })
+                            .unwrap_or_else(|| "mindmap".to_owned());
+                        let dir = this
+                            .active_tab()
+                            .and_then(|t| t.path.as_ref().and_then(|p| p.parent()))
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(default_user_dir);
+                        let rx = c.prompt_for_new_path(&dir, Some(&format!("{stem}.svg")));
+                        c.spawn(async move |weak, c| {
+                            if let Ok(Ok(Some(path))) = rx.await {
+                                let final_path = if path.extension().is_none() {
+                                    path.with_extension("svg")
+                                } else {
+                                    path
+                                };
+                                let res = std::fs::write(&final_path, svg.as_bytes());
+                                let _ = weak.update(c, |s, c| {
+                                    s.notice = Some(match res {
+                                        Ok(()) => format!(
+                                            "SVG → {}",
+                                            final_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("mindmap.svg")
+                                        ),
+                                        Err(e) => e.to_string(),
+                                    });
+                                    c.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    MarkmapEvent::ExportPng(svg) => {
+                        let svg = svg.clone();
+                        let bg = this.p().paper;
+                        let stem = this
+                            .active_tab()
+                            .map(|t| {
+                                t.path
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&t.name)
+                                    .to_owned()
+                            })
+                            .unwrap_or_else(|| "mindmap".to_owned());
+                        let dir = this
+                            .active_tab()
+                            .and_then(|t| t.path.as_ref().and_then(|p| p.parent()))
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(default_user_dir);
+                        let rx = c.prompt_for_new_path(&dir, Some(&format!("{stem}.png")));
+                        c.spawn(async move |weak, c| {
+                            if let Ok(Ok(Some(path))) = rx.await {
+                                let final_path = if path.extension().is_none() {
+                                    path.with_extension("png")
+                                } else {
+                                    path
+                                };
+                                let png_opt = c
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::desktop::mermaid_preview::rasterize_svg_via_gpui_png(
+                                            &svg,
+                                            Some(bg),
+                                        )
+                                        .map(|(png, _, _)| png)
+                                    })
+                                    .await;
+                                let _ = weak.update(c, |s, c| {
+                                    if let Some(png) = png_opt {
+                                        let res = std::fs::write(&final_path, &png);
+                                        s.notice = Some(match res {
+                                            Ok(()) => format!(
+                                                "PNG → {}",
+                                                final_path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("mindmap.png")
+                                            ),
+                                            Err(e) => e.to_string(),
+                                        });
+                                    }
+                                    c.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                }
+            });
+            self.mindmap_view = Some(entity);
+            self._mindmap_sub = Some(sub);
+        }
+        self.mindmap_open = true;
+        self.sync_mindmap_view(c);
+        if let Some(mv) = &self.mindmap_view {
+            mv.update(c, |m, _| m.request_fit());
+        }
+        c.notify();
+    }
+
+    pub(in crate::desktop) fn sync_mindmap_view(&mut self, c: &mut Context<Self>) {
+        if !self.mindmap_open {
+            return;
+        }
+        let Some(mv) = self.mindmap_view.clone() else {
+            return;
+        };
+        let p = self.p();
+        let lang = self.prefs.language;
+        let (title, md) = if let Some(tab) = self.active_tab() {
+            let writer_entity = tab.writer.clone();
+            let title = tab.name.clone();
+            let md = writer_entity.update(c, |wr, _| {
+                if wr.has_unsynced_prose() {
+                    wr.prose.to_markdown()
+                } else {
+                    wr.editor.document.source().to_owned()
+                }
+            });
+            (title, md)
+        } else {
+            (String::new(), String::new())
+        };
+        mv.update(c, |m, _| m.sync_document(&title, &md, p, lang));
     }
 
     pub(super) fn flush_window_bounds_before_close(&mut self, w: &Window) {
@@ -1449,6 +1686,9 @@ impl Workbench {
             graph_drawer_resize_hover: false,
             graph_drawer_resize_anchor: None,
             _graph_sub: None,
+            mindmap_view: None,
+            mindmap_open: false,
+            _mindmap_sub: None,
             ai_chat: crate::ai::ChatConversation::new(),
             ai_chat_input,
             ai_speech,

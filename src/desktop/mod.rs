@@ -7,6 +7,7 @@ mod docx_export;
 mod graph_view;
 mod highlight;
 mod html_preview;
+mod markmap_view;
 mod math_preview;
 mod media_actions;
 mod mermaid_preview;

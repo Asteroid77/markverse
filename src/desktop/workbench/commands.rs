@@ -322,6 +322,22 @@ impl Workbench {
                 action: CommandAction::ToggleGraphView,
             });
         }
+        items.push(CommandItem {
+            icon: "diagram",
+            category: t.cat_command,
+            scope: CommandScope::Command,
+            title: match self.prefs.language {
+                crate::preferences::UiLanguage::ZhCn => "切换思维导图视图 (Markmap)",
+                crate::preferences::UiLanguage::ZhTw => "切換心智圖檢視 (Markmap)",
+                crate::preferences::UiLanguage::Ja => "マインドマップ表示を切替 (Markmap)",
+                crate::preferences::UiLanguage::Ko => "마인드맵 보기 전환 (Markmap)",
+                crate::preferences::UiLanguage::En => "Toggle Mindmap View (Markmap)",
+            }
+            .into(),
+            hint: String::new(),
+            is_shortcut: false,
+            action: CommandAction::ToggleMindmapView,
+        });
         if self
             .active_tab()
             .is_some_and(|tab| tab.path.is_some() && !tab.saving)
@@ -500,6 +516,9 @@ impl Workbench {
             CommandAction::ToggleGraphView => {
                 self.toggle_graph_view(w, c);
             }
+            CommandAction::ToggleMindmapView => {
+                self.toggle_mindmap_view(w, c);
+            }
             CommandAction::OpenAppearance => {
                 self.settings_tab = 0;
                 self.show_panel(Panel::Appearance, w, c);
@@ -545,6 +564,7 @@ pub(in crate::desktop) enum CommandAction {
     JumpHeading(usize),
     TogglePreview,
     ToggleGraphView,
+    ToggleMindmapView,
     NewDoc,
     RenameCurrentFile,
     OpenFolder,

@@ -777,6 +777,15 @@ pub(super) fn render_block_node(
             {
                 return preview;
             }
+            if raw_kind.is_none()
+                && !editing_raw
+                && lang.eq_ignore_ascii_case("markmap")
+                && let Some(preview) = crate::desktop::markmap_view::render_markmap_preview(
+                    writer, &text, node_pos, p, cx,
+                )
+            {
+                return preview;
+            }
             let mermaid_err =
                 if raw_kind.is_none() && !editing_raw && lang.eq_ignore_ascii_case("mermaid") {
                     crate::desktop::mermaid_preview::mermaid_syntax_error(&text)

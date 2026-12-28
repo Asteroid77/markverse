@@ -688,6 +688,26 @@ impl Workbench {
                                 },
                             )
                             .when(has_tab, |d| d.child(mode_button))
+                            .when(has_tab, |d| {
+                                let mm_tip = match self.prefs.language {
+                                    crate::preferences::UiLanguage::ZhCn => "思维导图 (Markmap)",
+                                    crate::preferences::UiLanguage::ZhTw => "心智圖 (Markmap)",
+                                    crate::preferences::UiLanguage::Ja => {
+                                        "マインドマップ (Markmap)"
+                                    }
+                                    crate::preferences::UiLanguage::Ko => "마인드맵 (Markmap)",
+                                    crate::preferences::UiLanguage::En => "Mindmap View (Markmap)",
+                                };
+                                d.child(
+                                    button("titlebar-mindmap-toggle", "diagram", mm_tip, p, cx)
+                                        .compact()
+                                        .quiet()
+                                        .active(self.mindmap_open)
+                                        .on_click(
+                                            cx.listener(|s, _, w, c| s.toggle_mindmap_view(w, c)),
+                                        ),
+                                )
+                            })
                             .when(self.prefs.experimental_graph_view, |d| {
                                 d.child(
                                     button(
@@ -1486,7 +1506,7 @@ impl Workbench {
         let indent = depth as f32 * depth_step;
         let row_bg: Hsla = if is_active_file {
             rgb(p.nav_selected_bg(true)).into()
-        } else if is_context_target {
+        } else if is_context_target || is_kbd_selected {
             rgb(p.hover).into()
         } else {
             transparent_black()
@@ -1506,14 +1526,10 @@ impl Workbench {
             .role(Role::TreeItem)
             .relative()
             .w_full()
-            .when(is_context_target || is_kbd_selected, |d| {
+            .when(is_context_target, |d| {
                 d.rounded(px(6.5))
                     .border_1()
-                    .border_color(if is_context_target {
-                        p.accent_soft(if p.dark { 0.80 } else { 0.70 })
-                    } else {
-                        p.accent_soft(if p.dark { 0.65 } else { 0.50 })
-                    })
+                    .border_color(p.accent_soft(if p.dark { 0.80 } else { 0.70 }))
             })
             .child(
                 Button::new(("folder-file", index))
@@ -1543,21 +1559,27 @@ impl Workbench {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(fg_hex))
-                            .when(has_subfolders && directory, |d| {
-                                d.child(
-                                    div()
-                                        .size(px(14.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(rgb(p.muted))
-                                        .child(SpringChevron::new(
-                                            ("folder-chev", index),
-                                            is_open,
-                                            px(12.),
-                                        )),
-                                )
+                            .when(has_subfolders, |d| {
+                                if directory {
+                                    d.child(
+                                        div()
+                                            .size(px(14.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(p.muted))
+                                            .child(SpringChevron::new(
+                                                ("folder-chev", index),
+                                                is_open,
+                                                px(12.),
+                                            )),
+                                    )
+                                } else {
+                                    // Align child file icons directly with their parent folder's
+                                    // label start (`chevron 14 + gap 5 + folder 13.5 + gap 5 - step 16 - gap 5 = 16.5`).
+                                    d.child(div().w(px(16.5)).flex_shrink_0())
+                                }
                             })
                             .child(
                                 div()
@@ -4560,7 +4582,18 @@ impl Render for Workbench {
                                                 ),
                                         )
                                     })
-                                    .child(if let Some(writer) = writer {
+                                    .child(if self.mindmap_open
+                                        && writer.is_some()
+                                        && let Some(mv) = self.mindmap_view.clone()
+                                    {
+                                        self.sync_mindmap_view(cx);
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .child(mv)
+                                            .into_any_element()
+                                    } else if let Some(writer) = writer {
                                         div()
                                             .flex_1()
                                             .min_w_0()

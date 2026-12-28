@@ -356,6 +356,27 @@ pub fn to_html_with_options(
                         body.push_str("<div class=\"mermaid-card\">");
                         body.push_str(&sanitize_mermaid_svg_with_prefix(&svg, Some(&prefix)));
                         body.push_str("</div>\n");
+                    } else if lang_token.eq_ignore_ascii_case("markmap")
+                        && !code_buf.trim().is_empty()
+                    {
+                        let mp = crate::markmap::MarkmapPalette::from_theme(
+                            theme.paper,
+                            theme.rail,
+                            theme.ink,
+                            theme.muted,
+                            theme.edge,
+                            theme.accent,
+                            theme.dark,
+                        );
+                        let svg = crate::markmap::render_markmap_markdown_svg(
+                            &code_buf,
+                            "Markmap",
+                            crate::markmap::MarkmapLayoutMode::Right,
+                            mp,
+                        );
+                        body.push_str("<div class=\"mermaid-card\">");
+                        body.push_str(&svg);
+                        body.push_str("</div>\n");
                     } else {
                         let lang_label = if lang_token.is_empty() {
                             String::new()

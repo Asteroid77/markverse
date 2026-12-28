@@ -11,7 +11,7 @@ pub struct BlockEntry {
     pub suffix: &'static str,
 }
 
-pub const BLOCKS: [BlockEntry; 15] = [
+pub const BLOCKS: [BlockEntry; 16] = [
     BlockEntry {
         group: "基础块",
         icon: "paragraph",
@@ -181,11 +181,21 @@ pub const BLOCKS: [BlockEntry; 15] = [
         prefix: "```mermaid\n",
         suffix: "\n```",
     },
+    BlockEntry {
+        group: "插入",
+        icon: "graph",
+        title: "Markmap 思维导图",
+        description: "用 Markdown 标题与列表实时生成交互式思维导图",
+        keywords: "markmap mindmap 思维导图 脑图 导图 tree map",
+        hint: "map",
+        prefix: "```markmap\n",
+        suffix: "\n```",
+    },
 ];
 
 /// Display order for the grouped `/` Slash Menu (Pinned AI -> Style -> Lists -> Insert),
 /// preserving `BLOCKS` indices and top Style muscle-memory positions.
-pub(super) const SLASH_ORDER: [usize; 15] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 13, 14, 10, 9];
+pub(super) const SLASH_ORDER: [usize; 16] = [12, 0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 13, 14, 15, 10, 9];
 
 pub fn localized_block_group(index: usize, lang: crate::preferences::UiLanguage) -> &'static str {
     let t = crate::i18n::t(lang);
@@ -215,6 +225,13 @@ pub fn localized_block_title(index: usize, lang: crate::preferences::UiLanguage)
         12 => t.block_ai_title,
         13 => t.block_math_title,
         14 => t.block_mermaid_title,
+        15 => match lang {
+            crate::preferences::UiLanguage::ZhCn => "Markmap 思维导图",
+            crate::preferences::UiLanguage::ZhTw => "Markmap 心智圖",
+            crate::preferences::UiLanguage::Ja => "Markmap マインドマップ",
+            crate::preferences::UiLanguage::Ko => "Markmap 마인드맵",
+            crate::preferences::UiLanguage::En => "Markmap Mindmap",
+        },
         _ => BLOCKS.get(index).map(|b| b.title).unwrap_or(""),
     }
 }
@@ -237,6 +254,15 @@ pub fn localized_block_desc(index: usize, lang: crate::preferences::UiLanguage) 
         12 => t.block_ai_desc,
         13 => t.block_math_desc,
         14 => t.block_mermaid_desc,
+        15 => match lang {
+            crate::preferences::UiLanguage::ZhCn => "用 Markdown 标题与列表实时生成思维导图",
+            crate::preferences::UiLanguage::ZhTw => "用 Markdown 標題與清單即時產生心智圖",
+            crate::preferences::UiLanguage::Ja => "見出しとリストからマインドマップを生成",
+            crate::preferences::UiLanguage::Ko => "제목과 목록으로 마인드맵을 실시간 생성",
+            crate::preferences::UiLanguage::En => {
+                "Turn Markdown headings & lists into a live mindmap"
+            }
+        },
         _ => BLOCKS.get(index).map(|b| b.description).unwrap_or(""),
     }
 }
