@@ -184,6 +184,8 @@ pub(super) struct StyledSpan {
     pub(super) code: bool,
     pub(super) math: bool,
     pub(super) math_delim: bool,
+    pub(super) kbd: bool,
+    pub(super) kbd_delim: bool,
     pub(super) highlight: bool,
     pub(super) link: bool,
     pub(super) color_override: Option<u32>,

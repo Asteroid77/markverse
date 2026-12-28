@@ -4155,18 +4155,34 @@ impl Workbench {
                             caption
                         };
                         let img_copy_path = path.clone();
+                        let stage_img: AnyElement =
+                            if let Some(gif_data) = super::prose_view::load_animated_gif(&path) {
+                                super::prose_view::AnimatedGifElement {
+                                    id: ElementId::from("lightbox-gif"),
+                                    data: gif_data,
+                                    width: None,
+                                    height: None,
+                                    max_w: Some(px(max_w_f * zoom)),
+                                    max_h: Some(px(max_h_f * zoom)),
+                                    max_w_full: false,
+                                    rounded: px(10.),
+                                    object_fit: ObjectFit::Contain,
+                                }
+                                .into_any_element()
+                            } else {
+                                img(ImageSource::from(path))
+                                    .max_w(px(max_w_f * zoom))
+                                    .max_h(px(max_h_f * zoom))
+                                    .rounded(px(10.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            };
                         let stage = div()
                             .p(px(6.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                img(ImageSource::from(path))
-                                    .max_w(px(max_w_f * zoom))
-                                    .max_h(px(max_h_f * zoom))
-                                    .rounded(px(10.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                            .child(stage_img)
                             .into_any_element();
                         (
                             title,

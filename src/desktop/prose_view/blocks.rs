@@ -100,7 +100,7 @@ pub(super) fn render_block_node(
                 && !writer.read_only
                 && sel.from() >= node_pos
                 && sel.to() <= node_pos + node.node_size();
-            let heading_body = if !editing_heading && runs_spec.iter().any(|sp| sp.math) {
+            let heading_body = if !editing_heading && runs_spec.iter().any(|sp| sp.math || sp.kbd) {
                 render_inline_math_paragraph(
                     writer,
                     &text,
@@ -229,7 +229,10 @@ pub(super) fn render_block_node(
                     cx,
                 );
             }
-            if !editing_para && inline_images.is_empty() && runs_spec.iter().any(|sp| sp.math) {
+            if !editing_para
+                && inline_images.is_empty()
+                && runs_spec.iter().any(|sp| sp.math || sp.kbd)
+            {
                 return render_inline_math_paragraph(
                     writer,
                     &text,

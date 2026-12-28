@@ -655,6 +655,12 @@ pub fn to_html_with_options(
                 &heading_text,
                 &mut heading_break_pending,
             ),
+            Event::InlineHtml(html) if html.trim().eq_ignore_ascii_case("<kbd>") => {
+                body.push_str("<kbd>");
+            }
+            Event::InlineHtml(html) if html.trim().eq_ignore_ascii_case("</kbd>") => {
+                body.push_str("</kbd>");
+            }
             Event::Rule => body.push_str("<hr />\n"),
             Event::TaskListMarker(checked) => {
                 body.push_str(if checked {
@@ -1014,6 +1020,21 @@ code {{
   padding: 1px 5px;
   border-radius: 4px;
   overflow-wrap: anywhere;
+}}
+kbd {{
+  display: inline-block;
+  font-family: {code_font_stack};
+  font-size: 0.84em;
+  line-height: 1.25;
+  color: var(--ink);
+  background: var(--rail);
+  border: 1px solid var(--edge);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 1px 6px;
+  margin: 0 2px;
+  vertical-align: middle;
+  box-shadow: inset 0 -1px 0 var(--edge);
 }}
 .code-card {{
   margin: 1.25em 0;

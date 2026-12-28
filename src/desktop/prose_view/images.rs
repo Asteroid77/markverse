@@ -10,6 +10,160 @@ use crate::media::RemoteImageState;
 use crate::rich_editor::model::Node;
 use gpui_kit::{component::Sizable, prelude::*, *};
 use serde_json::Value;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Instant, UNIX_EPOCH},
+};
+
+/// A single decoded frame of an animated GIF ready for zero-copy GPUI GPU upload.
+struct AnimatedGifFrame {
+    image: Arc<RenderImage>,
+    /// Cumulative end timestamp in milliseconds within one loop cycle.
+    end_ms: u64,
+}
+
+/// Decoded multi-frame animated GIF cached across renders.
+pub(crate) struct AnimatedGifData {
+    frames: Vec<AnimatedGifFrame>,
+    total_ms: u64,
+}
+
+type AnimatedGifCache = Mutex<HashMap<(PathBuf, u64), Option<Arc<AnimatedGifData>>>>;
+
+static ANIMATED_GIF_CACHE: OnceLock<AnimatedGifCache> = OnceLock::new();
+
+fn animated_gif_cache() -> &'static AnimatedGifCache {
+    ANIMATED_GIF_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn looks_like_gif(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+    {
+        return true;
+    }
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 6];
+    f.read_exact(&mut magic).is_ok() && (&magic == b"GIF89a" || &magic == b"GIF87a")
+}
+
+/// Decode and cache a multi-frame animated GIF (`>= 2` frames). Returns `None` for
+/// static images or single-frame GIFs so callers fall back to GPUI's standard `img()`.
+pub(crate) fn load_animated_gif(path: &Path) -> Option<Arc<AnimatedGifData>> {
+    if !looks_like_gif(path) {
+        return None;
+    }
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let key = (path.to_path_buf(), mtime);
+    if let Ok(guard) = animated_gif_cache().lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+
+    let decoded = decode_animated_gif_frames(path);
+    if let Ok(mut guard) = animated_gif_cache().lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, decoded.clone());
+    }
+    decoded
+}
+
+fn decode_animated_gif_frames(path: &Path) -> Option<Arc<AnimatedGifData>> {
+    use image::{AnimationDecoder, codecs::gif::GifDecoder};
+    const MAX_FRAMES: usize = 240;
+    const MAX_PIXEL_BYTES: usize = 64 * 1024 * 1024;
+
+    let file = std::fs::File::open(path).ok()?;
+    let decoder = GifDecoder::new(std::io::BufReader::new(file)).ok()?;
+    let mut frames = Vec::new();
+    let mut total_ms: u64 = 0;
+    let mut total_bytes: usize = 0;
+
+    for frame_res in decoder.into_frames() {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(_) => break,
+        };
+        let (num, den) = frame.delay().numer_denom_ms();
+        let raw_ms = u64::from(num.checked_div(den).unwrap_or(100));
+        let delay_ms = if raw_ms < 20 { 100 } else { raw_ms };
+        let mut rgba = frame.into_buffer();
+        total_bytes = total_bytes.saturating_add(rgba.as_raw().len());
+        if frames.len() >= MAX_FRAMES || total_bytes > MAX_PIXEL_BYTES {
+            break;
+        }
+        // GPUI's RenderImage expects BGRA pixel order.
+        for px in rgba.pixels_mut() {
+            px.0.swap(0, 2);
+        }
+        let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+        total_ms = total_ms.saturating_add(delay_ms);
+        frames.push(AnimatedGifFrame {
+            image: render_img,
+            end_ms: total_ms,
+        });
+    }
+
+    if frames.len() < 2 || total_ms == 0 {
+        return None;
+    }
+    Some(Arc::new(AnimatedGifData { frames, total_ms }))
+}
+
+/// Native GPUI element that plays a multi-frame [`AnimatedGifData`] at its embedded
+/// frame delays via `window.request_animation_frame()`, pausing automatically when
+/// unmounted or scrolled out of view.
+#[derive(IntoElement)]
+pub(crate) struct AnimatedGifElement {
+    pub id: ElementId,
+    pub data: Arc<AnimatedGifData>,
+    pub width: Option<Pixels>,
+    pub height: Option<Pixels>,
+    pub max_w: Option<Pixels>,
+    pub max_h: Option<Pixels>,
+    pub max_w_full: bool,
+    pub rounded: Pixels,
+    pub object_fit: ObjectFit,
+}
+
+impl RenderOnce for AnimatedGifElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let started_at = *window
+            .use_keyed_state(self.id, cx, |_, _| Instant::now())
+            .read(cx);
+        let elapsed_ms = (started_at.elapsed().as_millis() as u64) % self.data.total_ms.max(1);
+        let idx = self
+            .data
+            .frames
+            .partition_point(|f| f.end_ms <= elapsed_ms)
+            .min(self.data.frames.len().saturating_sub(1));
+        let frame_img = Arc::clone(&self.data.frames[idx].image);
+        window.request_animation_frame();
+
+        img(ImageSource::Render(frame_img))
+            .when_some(self.width, |el, w| el.w(w))
+            .when_some(self.height, |el, h| el.h(h))
+            .when_some(self.max_w, |el, mw| el.max_w(mw))
+            .when_some(self.max_h, |el, mh| el.max_h(mh))
+            .when(self.max_w_full, |el| el.max_w_full())
+            .rounded(self.rounded)
+            .object_fit(self.object_fit)
+    }
+}
 
 fn cached_image_dimensions(writer: &Writer, path: &std::path::Path) -> Option<(u32, u32)> {
     const MAX_IMAGE_DIMS: usize = 256;
@@ -558,18 +712,49 @@ pub(in crate::desktop) fn render_image_card(
         let fitted = cached_image_dimensions(writer, &path)
             .map(|nat| fit_image_size(nat, max_w, max_h, custom_width));
 
-        let img_el = match fitted {
-            Some((w, h)) => img(ImageSource::from(path))
-                .w(px(w))
-                .h(px(h))
-                .rounded(px(6.))
-                .object_fit(ObjectFit::Fill),
-            None => img(ImageSource::from(path))
-                .max_h(px(max_h))
-                .max_w_full()
-                .when_some(custom_width, |el, w| el.w(px(w)))
-                .rounded(px(6.))
-                .object_fit(ObjectFit::Contain),
+        let img_el: AnyElement = if let Some(gif_data) = load_animated_gif(&path) {
+            match fitted {
+                Some((w, h)) => AnimatedGifElement {
+                    id: ElementId::from(("pm-gif", node_pos)),
+                    data: gif_data,
+                    width: Some(px(w)),
+                    height: Some(px(h)),
+                    max_w: None,
+                    max_h: None,
+                    max_w_full: false,
+                    rounded: px(6.),
+                    object_fit: ObjectFit::Fill,
+                }
+                .into_any_element(),
+                None => AnimatedGifElement {
+                    id: ElementId::from(("pm-gif", node_pos)),
+                    data: gif_data,
+                    width: custom_width.map(px),
+                    height: None,
+                    max_w: None,
+                    max_h: Some(px(max_h)),
+                    max_w_full: true,
+                    rounded: px(6.),
+                    object_fit: ObjectFit::Contain,
+                }
+                .into_any_element(),
+            }
+        } else {
+            match fitted {
+                Some((w, h)) => img(ImageSource::from(path))
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(6.))
+                    .object_fit(ObjectFit::Fill)
+                    .into_any_element(),
+                None => img(ImageSource::from(path))
+                    .max_h(px(max_h))
+                    .max_w_full()
+                    .when_some(custom_width, |el, w| el.w(px(w)))
+                    .rounded(px(6.))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+            }
         };
 
         let mut container = div()
