@@ -1063,189 +1063,195 @@ impl Render for MarkmapView {
                             ),
                     ),
             )
-            // Bottom-right floating Excalidraw-style control bar
+            // Bottom-center floating Excalidraw-style control bar
             .when(!is_empty, |d| {
                 d.child(
                     div()
-                        .id("markmap-toolbar")
                         .absolute()
                         .bottom(px(16.))
-                        .right(px(16.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(11.))
-                        .bg(rgb(fp.paper))
-                        .border_1()
-                        .border_color(rgb(fp.edge))
-                        .shadow_md()
+                        .left_0()
+                        .right_0()
                         .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                        .on_scroll(|_, _, c| c.stop_propagation())
-                        // Zoom controls
+                        .justify_center()
                         .child(
-                            Button::new("mm-zoom-out")
-                                .cursor_pointer()
-                                .ghost()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .text_color(rgb(fp.muted))
-                                .child(icon("minus").with_size(px(12.)))
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    let base = this
-                                        .camera_anim
-                                        .as_ref()
-                                        .map(|a| a.to_zoom)
-                                        .unwrap_or(this.zoom);
-                                    this.set_zoom_centered(base - 0.15);
-                                    c.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("mm-zoom-fit")
-                                .cursor_pointer()
-                                .ghost()
-                                .h(px(26.))
-                                .px(px(7.))
-                                .rounded(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(fp.ink))
-                                .tooltip(s.fit)
-                                .label(zoom_pct)
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    this.fit_to_viewport(true);
-                                    c.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("mm-zoom-in")
-                                .cursor_pointer()
-                                .ghost()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .text_color(rgb(fp.muted))
-                                .child(icon("plus").with_size(px(12.)))
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    let base = this
-                                        .camera_anim
-                                        .as_ref()
-                                        .map(|a| a.to_zoom)
-                                        .unwrap_or(this.zoom);
-                                    this.set_zoom_centered(base + 0.15);
-                                    c.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("mm-fit-canvas")
-                                .cursor_pointer()
-                                .ghost()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .text_color(rgb(fp.muted))
-                                .tooltip(s.fit)
-                                .child(icon("focus").with_size(px(13.)))
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    this.fit_to_viewport(true);
-                                    c.notify();
-                                })),
-                        )
-                        // Divider
-                        .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
-                        // Depth quick levels
-                        .child(depth_btn(
-                            "mm-d1",
-                            "L1",
-                            Some(1),
-                            self.max_depth == Some(1),
-                            cx,
-                        ))
-                        .child(depth_btn(
-                            "mm-d2",
-                            "L2",
-                            Some(2),
-                            self.max_depth == Some(2),
-                            cx,
-                        ))
-                        .child(depth_btn(
-                            "mm-d3",
-                            "L3",
-                            Some(3),
-                            self.max_depth == Some(3),
-                            cx,
-                        ))
-                        .child(depth_btn(
-                            "mm-dall",
-                            s.all,
-                            None,
-                            self.max_depth.is_none() && self.collapsed.is_empty(),
-                            cx,
-                        ))
-                        // Divider
-                        .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
-                        // Layout mode toggle
-                        .child(
-                            Button::new("mm-layout-mode")
-                                .cursor_pointer()
-                                .ghost()
-                                .h(px(26.))
+                            div()
+                                .id("markmap-toolbar")
                                 .px(px(8.))
-                                .rounded(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(fp.ink))
-                                .label(layout_label)
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    this.toggle_layout_mode();
-                                    c.notify();
-                                })),
-                        )
-                        // Divider
-                        .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
-                        // Export actions
-                        .child(
-                            Button::new("mm-copy-png")
-                                .cursor_pointer()
-                                .ghost()
-                                .h(px(26.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(fp.muted))
-                                .label(s.copy_img)
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    let svg = this.current_svg();
-                                    c.emit(MarkmapEvent::CopyPng(svg));
-                                })),
-                        )
-                        .child(
-                            Button::new("mm-export-svg")
-                                .cursor_pointer()
-                                .ghost()
-                                .h(px(26.))
-                                .px(px(7.))
-                                .rounded(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(fp.muted))
-                                .label("SVG")
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    let svg = this.current_svg();
-                                    c.emit(MarkmapEvent::ExportSvg(svg));
-                                })),
-                        )
-                        .child(
-                            Button::new("mm-export-png")
-                                .cursor_pointer()
-                                .ghost()
-                                .h(px(26.))
-                                .px(px(7.))
-                                .rounded(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(fp.muted))
-                                .label("PNG")
-                                .on_click(cx.listener(|this, _, _, c| {
-                                    let svg = this.current_svg();
-                                    c.emit(MarkmapEvent::ExportPng(svg));
-                                })),
+                                .py(px(5.))
+                                .rounded(px(11.))
+                                .bg(rgb(fp.paper))
+                                .border_1()
+                                .border_color(rgb(fp.edge))
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                                .on_scroll(|_, _, c| c.stop_propagation())
+                                // Zoom controls
+                                .child(
+                                    Button::new("mm-zoom-out")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .size(px(26.))
+                                        .rounded(px(6.))
+                                        .text_color(rgb(fp.muted))
+                                        .child(icon("minus").with_size(px(12.)))
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            let base = this
+                                                .camera_anim
+                                                .as_ref()
+                                                .map(|a| a.to_zoom)
+                                                .unwrap_or(this.zoom);
+                                            this.set_zoom_centered(base - 0.15);
+                                            c.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mm-zoom-fit")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px(px(7.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.ink))
+                                        .tooltip(s.fit)
+                                        .label(zoom_pct)
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            this.fit_to_viewport(true);
+                                            c.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mm-zoom-in")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .size(px(26.))
+                                        .rounded(px(6.))
+                                        .text_color(rgb(fp.muted))
+                                        .child(icon("plus").with_size(px(12.)))
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            let base = this
+                                                .camera_anim
+                                                .as_ref()
+                                                .map(|a| a.to_zoom)
+                                                .unwrap_or(this.zoom);
+                                            this.set_zoom_centered(base + 0.15);
+                                            c.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mm-fit-canvas")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .size(px(26.))
+                                        .rounded(px(6.))
+                                        .text_color(rgb(fp.muted))
+                                        .tooltip(s.fit)
+                                        .child(icon("focus").with_size(px(13.)))
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            this.fit_to_viewport(true);
+                                            c.notify();
+                                        })),
+                                )
+                                // Divider
+                                .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
+                                // Depth quick levels
+                                .child(depth_btn(
+                                    "mm-d1",
+                                    "L1",
+                                    Some(1),
+                                    self.max_depth == Some(1),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "mm-d2",
+                                    "L2",
+                                    Some(2),
+                                    self.max_depth == Some(2),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "mm-d3",
+                                    "L3",
+                                    Some(3),
+                                    self.max_depth == Some(3),
+                                    cx,
+                                ))
+                                .child(depth_btn(
+                                    "mm-dall",
+                                    s.all,
+                                    None,
+                                    self.max_depth.is_none() && self.collapsed.is_empty(),
+                                    cx,
+                                ))
+                                // Divider
+                                .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
+                                // Layout mode toggle
+                                .child(
+                                    Button::new("mm-layout-mode")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.ink))
+                                        .label(layout_label)
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            this.toggle_layout_mode();
+                                            c.notify();
+                                        })),
+                                )
+                                // Divider
+                                .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
+                                // Export actions
+                                .child(
+                                    Button::new("mm-copy-png")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.muted))
+                                        .label(s.copy_img)
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            let svg = this.current_svg();
+                                            c.emit(MarkmapEvent::CopyPng(svg));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mm-export-svg")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px(px(7.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.muted))
+                                        .label("SVG")
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            let svg = this.current_svg();
+                                            c.emit(MarkmapEvent::ExportSvg(svg));
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mm-export-png")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px(px(7.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.muted))
+                                        .label("PNG")
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            let svg = this.current_svg();
+                                            c.emit(MarkmapEvent::ExportPng(svg));
+                                        })),
+                                ),
                         ),
                 )
             })

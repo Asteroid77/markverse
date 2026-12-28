@@ -2955,8 +2955,8 @@ impl Workbench {
     fn footer(
         &self,
         chrome_opacity: f32,
-        wide_canvas: bool,
-        has_headings: bool,
+        _wide_canvas: bool,
+        _has_headings: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.p();
@@ -3093,12 +3093,13 @@ impl Workbench {
         }
         let line = source[..safe_head].bytes().filter(|&b| b == b'\n').count() + 1;
 
-        let toc_active = if self.prefs.toc_in_sidebar {
-            self.sidebar && self.outline && !self.focus_mode
-        } else {
-            has_headings
-                && !self.focus_mode
-                && ((wide_canvas && self.toc_pinned) || (!wide_canvas && self.toc_narrow_open))
+        let mindmap_active = self.mindmap_open;
+        let mm_tip = match self.prefs.language {
+            crate::preferences::UiLanguage::ZhCn => "思维导图视图 (Markmap)",
+            crate::preferences::UiLanguage::ZhTw => "心智圖檢視 (Markmap)",
+            crate::preferences::UiLanguage::Ja => "マインドマップ表示 (Markmap)",
+            crate::preferences::UiLanguage::Ko => "마인드맵 보기 (Markmap)",
+            crate::preferences::UiLanguage::En => "Mindmap View (Markmap)",
         };
         let sep = || {
             div()
@@ -3134,49 +3135,30 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .opacity(chrome_opacity)
-                    // ── Left: lightweight view toggles (Outline + Source) ──
+                    // ── Left: lightweight view toggles (Markmap + Source) ──
                     .child(
-                        Button::new("footer-outline")
+                        Button::new("footer-markmap")
                             .ghost()
                             .cursor_pointer()
                             .h(px(24.))
                             .px(px(7.))
                             .rounded(px(5.))
                             .text_size(px(ui - 1.5))
-                            .text_color(rgb(if toc_active { p.accent } else { p.muted }))
-                            .when(toc_active, |b| {
+                            .text_color(rgb(if mindmap_active { p.accent } else { p.muted }))
+                            .when(mindmap_active, |b| {
                                 b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
                             })
-                            .tooltip(if has_headings {
-                                t.status_toggle_toc
-                            } else {
-                                t.status_toc_needs_heading
-                            })
+                            .tooltip(mm_tip)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(icon("outline").with_size(px(12.5)))
-                                    .child(t.status_toc),
+                                    .child(icon("diagram").with_size(px(12.5)))
+                                    .child("Markmap"),
                             )
-                            .on_click(cx.listener(move |s, _, _, c| {
-                                s.focus_mode = false;
-                                if s.prefs.toc_in_sidebar {
-                                    if s.sidebar && s.outline {
-                                        s.sidebar = false;
-                                    } else {
-                                        s.sidebar = true;
-                                        s.outline = true;
-                                    }
-                                    s.session_changed();
-                                } else if wide_canvas {
-                                    s.toc_pinned = !s.toc_pinned;
-                                    s.toc_hover = false;
-                                } else {
-                                    s.toc_narrow_open = !s.toc_narrow_open;
-                                }
-                                c.notify();
+                            .on_click(cx.listener(|s, _, w, c| {
+                                s.toggle_mindmap_view(w, c);
                             })),
                     )
                     .when(!read_only, |d| {
@@ -3188,8 +3170,12 @@ impl Workbench {
                                 .px(px(7.))
                                 .rounded(px(5.))
                                 .text_size(px(ui - 1.5))
-                                .text_color(rgb(if source_mode { p.accent } else { p.muted }))
-                                .when(source_mode, |b| {
+                                .text_color(rgb(if source_mode && !mindmap_active {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                }))
+                                .when(source_mode && !mindmap_active, |b| {
                                     b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
                                 })
                                 .tooltip(platform::labeled_shift_shortcut(
@@ -3205,7 +3191,10 @@ impl Workbench {
                                         .child(t.status_source_short),
                                 )
                                 .on_click(cx.listener(|s, _, w, c| {
-                                    if let Some(writer) = s.active_writer() {
+                                    if s.mindmap_open {
+                                        s.mindmap_open = false;
+                                        s.set_mode(true, false, w, c);
+                                    } else if let Some(writer) = s.active_writer() {
                                         let next = !writer.read(c).editor.source_mode();
                                         s.set_mode(next, false, w, c);
                                     }
