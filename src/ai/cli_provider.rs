@@ -129,6 +129,48 @@ pub fn format_cli_prompt(req: &ChatRequest) -> String {
     out
 }
 
+/// Safely cap a CLI argument string so Windows `CreateProcessW` (32,767 UTF-16 code units)
+/// never fails with OS error 206 on very long documents, while preserving both the leading
+/// system instructions and the trailing user request.
+fn cap_cli_arg_prompt(prompt: String, max_utf16: usize) -> String {
+    if prompt.encode_utf16().count() <= max_utf16 {
+        return prompt;
+    }
+    let marker = "\n\n[...内容过长，已自动省略中间部分以适配本地 CLI 参数长度限制...]\n\n";
+    let marker_u16 = marker.encode_utf16().count();
+    let budget = max_utf16.saturating_sub(marker_u16);
+    let head_budget = (budget * 2) / 5;
+    let tail_budget = budget.saturating_sub(head_budget);
+
+    let mut head_end = 0usize;
+    let mut u16_count = 0usize;
+    for (idx, ch) in prompt.char_indices() {
+        let len = ch.len_utf16();
+        if u16_count + len > head_budget {
+            break;
+        }
+        u16_count += len;
+        head_end = idx + ch.len_utf8();
+    }
+
+    let mut tail_start = prompt.len();
+    let mut tail_u16 = 0usize;
+    for (idx, ch) in prompt.char_indices().rev() {
+        let len = ch.len_utf16();
+        if tail_u16 + len > tail_budget || idx < head_end {
+            break;
+        }
+        tail_u16 += len;
+        tail_start = idx;
+    }
+
+    let mut out = String::with_capacity(head_end + marker.len() + (prompt.len() - tail_start));
+    out.push_str(&prompt[..head_end]);
+    out.push_str(marker);
+    out.push_str(&prompt[tail_start..]);
+    out
+}
+
 /// Build the exact program, read-only arguments, and `stdin` payload for a local CLI tool.
 pub fn build_cli_invocation(kind: LocalCliKind, command: &str, req: &ChatRequest) -> CliInvocation {
     let program = {
@@ -196,7 +238,10 @@ pub fn build_cli_invocation(kind: LocalCliKind, command: &str, req: &ChatRequest
                 args.push(m);
             }
             args.push("--print".to_owned());
-            args.push(std::mem::take(&mut stdin_prompt));
+            args.push(cap_cli_arg_prompt(
+                std::mem::take(&mut stdin_prompt),
+                26_000,
+            ));
         }
         LocalCliKind::OpenCode => {
             args.extend(["run".to_owned(), "--format".to_owned(), "json".to_owned()]);
@@ -432,12 +477,29 @@ impl CliStreamParser {
     ) -> Result<(), AiError> {
         let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
+            "thought" | "thinking" => {
+                if let Some(t) = v
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.get("thought").and_then(Value::as_str))
+                    .or_else(|| v.get("text").and_then(Value::as_str))
+                {
+                    self.emit_reasoning(t, on_event);
+                }
+            }
             "message" => {
                 let role = v.get("role").and_then(Value::as_str).unwrap_or("");
-                if matches!(role, "assistant" | "model")
-                    && let Some(t) = v.get("content").and_then(Value::as_str)
-                {
-                    self.emit_text(t, on_event);
+                if matches!(role, "assistant" | "model") {
+                    if let Some(t) = v.get("thought").and_then(Value::as_str) {
+                        self.emit_reasoning(t, on_event);
+                    }
+                    if let Some(t) = v.get("content").and_then(Value::as_str) {
+                        if v.get("is_thought").and_then(Value::as_bool) == Some(true) {
+                            self.emit_reasoning(t, on_event);
+                        } else {
+                            self.emit_text(t, on_event);
+                        }
+                    }
                 }
             }
             "result" => {
@@ -1279,5 +1341,44 @@ mod tests {
             models,
             vec!["gemini-4-neon-high", "claude-sonnet-5-5-medium"]
         );
+    }
+
+    #[test]
+    fn caps_long_agy_cli_arg_prompt_preserving_head_and_tail() {
+        let long_body = "中".repeat(30_000);
+        let req = ChatRequest {
+            model: "default".into(),
+            messages: vec![ChatMessage::user(format!("{long_body}\nFINAL_QUESTION"))],
+            system_prompt: Some("SYSTEM_HEAD".into()),
+            temperature: None,
+            max_tokens: None,
+        };
+        let inv = build_cli_invocation(LocalCliKind::Antigravity, "", &req);
+        let p_idx = inv.args.iter().position(|a| a == "--print").unwrap();
+        let arg = &inv.args[p_idx + 1];
+        assert!(arg.encode_utf16().count() <= 26_000);
+        assert!(arg.contains("SYSTEM_HEAD"));
+        assert!(arg.ends_with("FINAL_QUESTION"));
+    }
+
+    #[test]
+    fn parses_gemini_thought_events_as_reasoning() {
+        let mut gemini = CliStreamParser::new(LocalCliKind::Gemini);
+        let mut thinking = String::new();
+        let mut text = String::new();
+        for line in [
+            r#"{"type":"thought","content":"step 1 "}"#,
+            r#"{"type":"message","role":"model","thought":"step 2","content":"Final answer"}"#,
+        ] {
+            gemini
+                .parse_line(line, &mut |ev| match ev {
+                    StreamEvent::ReasoningDelta(s) => thinking.push_str(&s),
+                    StreamEvent::Delta(s) => text.push_str(&s),
+                    StreamEvent::Done(_) => {}
+                })
+                .unwrap();
+        }
+        assert_eq!(thinking, "step 1 step 2");
+        assert_eq!(text, "Final answer");
     }
 }
