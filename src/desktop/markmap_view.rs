@@ -717,11 +717,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
             copy_img: "复制图片",
             empty_title: "当前文档还没有标题或列表结构",
             empty_hint: "使用 # 标题或 - 列表组织内容，思维导图会自动实时生成",
-            dblclick_hint: if cfg!(target_os = "macos") {
-                "双指 / 拖拽平移 · ⌘ + 滚轮缩放 · 双击节点跳转正文"
-            } else {
-                "拖拽 / 滚轮平移 · Ctrl + 滚轮缩放 · 双击节点跳转正文"
-            },
+            dblclick_hint: "拖拽平移 · 滚轮缩放 · 双击节点跳转正文",
         },
         UiLanguage::ZhTw => MarkmapStrings {
             back_to_edit: "返回編輯",
@@ -732,11 +728,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
             copy_img: "複製圖片",
             empty_title: "目前文件尚未包含標題或清單結構",
             empty_hint: "使用 # 標題或 - 清單組織內容，心智圖會自動即時產生",
-            dblclick_hint: if cfg!(target_os = "macos") {
-                "雙指 / 拖曳平移 · ⌘ + 滾輪縮放 · 雙擊節點跳轉正文"
-            } else {
-                "拖曳 / 滾輪平移 · Ctrl + 滾輪縮放 · 雙擊節點跳轉正文"
-            },
+            dblclick_hint: "拖曳平移 · 滾輪縮放 · 雙擊節點跳轉正文",
         },
         UiLanguage::Ja => MarkmapStrings {
             back_to_edit: "編集に戻る",
@@ -747,11 +739,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
             copy_img: "画像コピー",
             empty_title: "見出しまたはリストがまだありません",
             empty_hint: "# 見出しや - リストで構造を書くとマインドマップが自動生成されます",
-            dblclick_hint: if cfg!(target_os = "macos") {
-                "スクロール/ドラッグで移動 · ⌘+スクロールで拡大縮小 · ダブルクリックで本文へ"
-            } else {
-                "ドラッグ/スクロールで移動 · Ctrl+スクロールで拡大縮小 · ダブルクリックで本文へ"
-            },
+            dblclick_hint: "ドラッグで移動 · スクロールで拡大縮小 · ダブルクリックで本文へ移動",
         },
         UiLanguage::Ko => MarkmapStrings {
             back_to_edit: "편집으로 돌아가기",
@@ -762,11 +750,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
             copy_img: "이미지 복사",
             empty_title: "제목이나 목록 구조가 아직 없습니다",
             empty_hint: "# 제목이나 - 목록으로 구조를 작성하면 마인드맵이 자동으로 생성됩니다",
-            dblclick_hint: if cfg!(target_os = "macos") {
-                "스크롤/드래그 이동 · ⌘+스크롤 확대/축소 · 노드 더블클릭으로 본문 이동"
-            } else {
-                "드래그/스크롤 이동 · Ctrl+스크롤 확대/축소 · 노드 더블클릭으로 본문 이동"
-            },
+            dblclick_hint: "드래그 이동 · 스크롤 확대/축소 · 노드 더블클릭으로 본문 이동",
         },
         UiLanguage::En => MarkmapStrings {
             back_to_edit: "Back to Editor",
@@ -777,11 +761,7 @@ fn strings(lang: UiLanguage) -> MarkmapStrings {
             copy_img: "Copy PNG",
             empty_title: "No headings or lists yet",
             empty_hint: "Structure your note with # headings or - lists to build a live mindmap",
-            dblclick_hint: if cfg!(target_os = "macos") {
-                "Scroll / Drag to pan · ⌘ + Scroll to zoom · Double-click node to jump"
-            } else {
-                "Drag / Scroll to pan · Ctrl + Scroll to zoom · Double-click node to jump"
-            },
+            dblclick_hint: "Drag to pan · Scroll to zoom · Double-click a node to jump",
         },
     }
 }
@@ -961,41 +941,26 @@ impl Render for MarkmapView {
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, c| {
                 this.camera_anim = None;
-                let delta = ev.delta.pixel_delta(px(36.));
-                let dx = f32::from(delta.x);
+                let delta = ev.delta.pixel_delta(px(28.));
                 let dy = f32::from(delta.y);
-                if ev.modifiers.control || ev.modifiers.platform {
-                    // Ctrl/Cmd + Wheel (and macOS trackpad pinch-to-zoom) zooms around cursor.
-                    if dy.abs() < 0.01 {
-                        return;
-                    }
-                    let step = (dy / 84.0).clamp(-1.0, 1.0);
-                    let factor = 1.16_f32.powf(step);
-                    let old_zoom = this.zoom;
-                    let new_zoom = (old_zoom * factor).clamp(0.25, 2.50);
-                    if (new_zoom - old_zoom).abs() > 0.0001 {
-                        let vp = this.viewport_bounds.get();
-                        let mx = f32::from(ev.position.x - vp.origin.x);
-                        let my = f32::from(ev.position.y - vp.origin.y);
-                        let ratio = new_zoom / old_zoom;
-                        let new_px = mx - (mx - f32::from(this.pan.x)) * ratio;
-                        let new_py = my - (my - f32::from(this.pan.y)) * ratio;
-                        this.pan = point(px(new_px), px(new_py));
-                        this.zoom = new_zoom;
-                        c.notify();
-                    }
-                } else {
-                    // Plain scroll / macOS two-finger trackpad scroll pans smoothly in 2D;
-                    // Shift + vertical mouse wheel pans horizontally.
-                    let (pan_dx, pan_dy) = if ev.modifiers.shift && dx.abs() < 0.01 {
-                        (dy, 0.0)
-                    } else {
-                        (dx, dy)
-                    };
-                    if pan_dx.abs() >= 0.01 || pan_dy.abs() >= 0.01 {
-                        this.pan = point(this.pan.x + px(pan_dx), this.pan.y + px(pan_dy));
-                        c.notify();
-                    }
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                // Zoom smoothly around the exact cursor position (supports both plain wheel and Ctrl/Cmd+wheel).
+                let step = (dy / 84.0).clamp(-1.0, 1.0);
+                let factor = 1.16_f32.powf(step);
+                let old_zoom = this.zoom;
+                let new_zoom = (old_zoom * factor).clamp(0.25, 2.50);
+                if (new_zoom - old_zoom).abs() > 0.0001 {
+                    let vp = this.viewport_bounds.get();
+                    let mx = f32::from(ev.position.x - vp.origin.x);
+                    let my = f32::from(ev.position.y - vp.origin.y);
+                    let ratio = new_zoom / old_zoom;
+                    let new_px = mx - (mx - f32::from(this.pan.x)) * ratio;
+                    let new_py = my - (my - f32::from(this.pan.y)) * ratio;
+                    this.pan = point(px(new_px), px(new_py));
+                    this.zoom = new_zoom;
+                    c.notify();
                 }
                 c.stop_propagation();
             }))
