@@ -3094,12 +3094,59 @@ impl Workbench {
         let line = source[..safe_head].bytes().filter(|&b| b == b'\n').count() + 1;
 
         let mindmap_active = self.mindmap_open;
-        let (mm_label, mm_tip) = match self.prefs.language {
-            crate::preferences::UiLanguage::ZhCn => ("导图", "思维导图视图 (Markmap)"),
-            crate::preferences::UiLanguage::ZhTw => ("心智圖", "心智圖檢視 (Markmap)"),
-            crate::preferences::UiLanguage::Ja => ("マップ", "マインドマップ表示 (Markmap)"),
-            crate::preferences::UiLanguage::Ko => ("맵", "마인드맵 보기 (Markmap)"),
-            crate::preferences::UiLanguage::En => ("Mindmap", "Mindmap View (Markmap)"),
+        let visual_active = !mindmap_active && !source_mode;
+        let source_active = !mindmap_active && source_mode;
+        let (visual_label, visual_tip, mm_label, mm_tip) = match self.prefs.language {
+            crate::preferences::UiLanguage::ZhCn => (
+                if read_only { "阅读" } else { "编辑" },
+                if read_only {
+                    "阅读视图"
+                } else {
+                    "可视化编辑视图"
+                },
+                "导图",
+                "思维导图视图 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::ZhTw => (
+                if read_only { "閱讀" } else { "編輯" },
+                if read_only {
+                    "閱讀檢視"
+                } else {
+                    "視覺化編輯檢視"
+                },
+                "心智圖",
+                "心智圖檢視 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::Ja => (
+                if read_only { "閲覧" } else { "編集" },
+                if read_only {
+                    "閲覧モード"
+                } else {
+                    "ビジュアル編集"
+                },
+                "マップ",
+                "マインドマップ表示 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::Ko => (
+                if read_only { "읽기" } else { "편집" },
+                if read_only {
+                    "읽기 보기"
+                } else {
+                    "시각적 편집 보기"
+                },
+                "맵",
+                "마인드맵 보기 (Markmap)",
+            ),
+            crate::preferences::UiLanguage::En => (
+                if read_only { "Read" } else { "Editor" },
+                if read_only {
+                    "Reading View"
+                } else {
+                    "Visual Editor"
+                },
+                "Mindmap",
+                "Mindmap View (Markmap)",
+            ),
         };
         let sep = || {
             div()
@@ -3135,72 +3182,108 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .opacity(chrome_opacity)
-                    // ── Left: lightweight view toggles (Markmap + Source) ──
+                    // ── Left: closed-loop 3-state view switcher (Editor / Mindmap / Source) ──
                     .child(
-                        Button::new("footer-markmap")
-                            .ghost()
-                            .cursor_pointer()
-                            .h(px(24.))
-                            .px(px(7.))
-                            .rounded(px(5.))
-                            .text_size(px(ui - 1.5))
-                            .text_color(rgb(if mindmap_active { p.accent } else { p.muted }))
-                            .when(mindmap_active, |b| {
-                                b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
-                            })
-                            .tooltip(mm_tip)
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(icon("diagram").with_size(px(12.5)))
-                                    .child(mm_label),
-                            )
-                            .on_click(cx.listener(|s, _, w, c| {
-                                s.toggle_mindmap_view(w, c);
-                            })),
-                    )
-                    .when(!read_only, |d| {
-                        d.child(
-                            Button::new("footer-source")
-                                .ghost()
-                                .cursor_pointer()
-                                .h(px(24.))
-                                .px(px(7.))
-                                .rounded(px(5.))
-                                .text_size(px(ui - 1.5))
-                                .text_color(rgb(if source_mode && !mindmap_active {
-                                    p.accent
-                                } else {
-                                    p.muted
-                                }))
-                                .when(source_mode && !mindmap_active, |b| {
-                                    b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
-                                })
-                                .tooltip(platform::labeled_shift_shortcut(
-                                    t.status_source_tooltip,
-                                    "M",
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(icon("code").with_size(px(12.5)))
-                                        .child(t.status_source_short),
-                                )
-                                .on_click(cx.listener(|s, _, w, c| {
-                                    if s.mindmap_open {
+                                Button::new("footer-visual")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .text_size(px(ui - 1.5))
+                                    .text_color(rgb(if visual_active { p.accent } else { p.muted }))
+                                    .when(visual_active, |b| {
+                                        b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                    })
+                                    .tooltip(visual_tip)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                icon(if read_only { "read" } else { "edit" })
+                                                    .with_size(px(12.5)),
+                                            )
+                                            .child(visual_label),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, c| {
                                         s.mindmap_open = false;
-                                        s.set_mode(true, false, w, c);
-                                    } else if let Some(writer) = s.active_writer() {
-                                        let next = !writer.read(c).editor.source_mode();
-                                        s.set_mode(next, false, w, c);
-                                    }
-                                })),
-                        )
-                    })
+                                        s.set_mode(false, read_only, w, c);
+                                    })),
+                            )
+                            .child(
+                                Button::new("footer-markmap")
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .text_size(px(ui - 1.5))
+                                    .text_color(rgb(if mindmap_active {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    }))
+                                    .when(mindmap_active, |b| {
+                                        b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                    })
+                                    .tooltip(mm_tip)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(icon("diagram").with_size(px(12.5)))
+                                            .child(mm_label),
+                                    )
+                                    .on_click(cx.listener(|s, _, w, c| {
+                                        if !s.mindmap_open {
+                                            s.toggle_mindmap_view(w, c);
+                                        }
+                                    })),
+                            )
+                            .when(!read_only, |d| {
+                                d.child(
+                                    Button::new("footer-source")
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .rounded(px(5.))
+                                        .text_size(px(ui - 1.5))
+                                        .text_color(rgb(if source_active {
+                                            p.accent
+                                        } else {
+                                            p.muted
+                                        }))
+                                        .when(source_active, |b| {
+                                            b.bg(p.accent_soft(if p.dark { 0.20 } else { 0.11 }))
+                                        })
+                                        .tooltip(platform::labeled_shift_shortcut(
+                                            t.status_source_tooltip,
+                                            "M",
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(icon("code").with_size(px(12.5)))
+                                                .child(t.status_source_short),
+                                        )
+                                        .on_click(cx.listener(|s, _, w, c| {
+                                            s.mindmap_open = false;
+                                            s.set_mode(true, false, w, c);
+                                        })),
+                                )
+                            }),
+                    )
                     .child(div().flex_1())
                     // ── Right: quiet status (only when noteworthy) · words (+ doc info hover) · line (source mode only) ──
                     .when_some(quiet_status, |d, msg| {
