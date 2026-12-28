@@ -275,6 +275,21 @@ fn insert_image_creates_standalone_block_and_undoes_cleanly() {
         doc.to_markdown()
     );
 
+    // 4b. An empty blank line between an image and a following block deletes the blank line
+    //     on Backspace instead of trapping the user by selecting the image above.
+    let mut sandwiched = ProseEngine::from_markdown("![pic](./a.png)\n\nNext paragraph");
+    assert!(sandwiched.insert_paragraph_after_active());
+    assert!(
+        sandwiched.adjacent_image_block(false).is_none(),
+        "empty blank line before another block should not trap Backspace on the image"
+    );
+    assert!(sandwiched.delete_backward());
+    let md_after = sandwiched.to_markdown();
+    assert!(
+        md_after.contains("![pic](./a.png)") && md_after.contains("Next paragraph"),
+        "Backspace should remove only the empty line, preserving both image and next block: {md_after:?}"
+    );
+
     // 5. Select All (Ctrl+A) + Copy (Ctrl+C) + Paste (Ctrl+V) preserves images cleanly
     let mut img_doc = ProseEngine::from_markdown("# 封面\n");
     assert!(img_doc.insert_image("C:/Users/demo/images/test.png", "示例图"));

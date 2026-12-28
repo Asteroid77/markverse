@@ -504,7 +504,10 @@ impl ProseEngine {
                 }
                 if rpos.depth == 1 && rpos.index(0) > 0 {
                     let prev_sibling = self.state.doc().child(rpos.index(0) - 1);
-                    if prev_sibling.ty().name() == "codeBlock" {
+                    if prev_sibling.ty().name() == "codeBlock"
+                        || (Self::is_standalone_image_block(prev_sibling)
+                            && rpos.parent().content().size() == 0)
+                    {
                         if rpos.parent().content().size() == 0 {
                             let block_from = rpos.before(1);
                             let block_to = rpos.after(1);
@@ -677,6 +680,11 @@ impl ProseEngine {
             && rpos.depth == 1
             && rpos.parent().ty().name() == "paragraph"
         {
+            // An empty blank line sitting between an image and a following block should be
+            // deleted directly on Backspace instead of trapping the user by selecting the image.
+            if rpos.parent().content().size() == 0 && child_index + 1 < container.child_count() {
+                return None;
+            }
             let prev = container.child(child_index - 1);
             if Self::is_standalone_image_block(prev) {
                 return Some(rpos.before(rpos.depth).saturating_sub(prev.node_size()));
