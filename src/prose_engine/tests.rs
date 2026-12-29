@@ -1315,3 +1315,77 @@ fn table_select_single_row_and_column_copies_formatted_markdown_and_html() {
         "| 名称 | 数量 | 说明 |\n| :--- | :---: | ---: |\n| *香蕉* | 5 | 普通 |"
     );
 }
+
+#[test]
+fn cjk_fullwidth_punct_emphasis_and_code_inside_bold_or_link_roundtrip() {
+    // 1. CJK fullwidth punctuation adjacent to CJK chars must parse as bold/italic/strike
+    //    without exposing raw delimiters or leaking sentinels.
+    let cjk_md = "这里**「示例文本」与「另一段内容」**后面\n\n测试*（补充说明）*效果\n\n删除~~《旧版文档》~~内容\n";
+    let eng = ProseEngine::from_markdown(cjk_md);
+    let doc = eng.doc();
+    assert_eq!(doc.child_count(), 3);
+    let p0 = doc.child(0);
+    assert!(
+        !p0.text_content().contains('*') && !p0.text_content().contains('\u{200A}'),
+        "bold around CJK punctuation should not expose `*` or sentinel: {:?}",
+        p0.text_content()
+    );
+    assert!(
+        (0..p0.child_count()).any(|i| p0.child(i).marks().iter().any(|m| m.ty().name() == "bold")),
+        "expected bold mark in p0"
+    );
+    let p1 = doc.child(1);
+    assert!(
+        !p1.text_content().contains('*')
+            && (0..p1.child_count()).any(|i| p1
+                .child(i)
+                .marks()
+                .iter()
+                .any(|m| m.ty().name() == "italic")),
+        "expected italic mark in p1: {:?}",
+        p1.text_content()
+    );
+    let p2 = doc.child(2);
+    assert!(
+        !p2.text_content().contains('~')
+            && (0..p2.child_count()).any(|i| p2
+                .child(i)
+                .marks()
+                .iter()
+                .any(|m| m.ty().name() == "strike")),
+        "expected strike mark in p2: {:?}",
+        p2.text_content()
+    );
+
+    // HTML export must also render them identically.
+    let html = crate::export::to_html("CJK", cjk_md, crate::export::ExportTheme::default());
+    assert!(html.contains("<strong>「示例文本」与「另一段内容」</strong>"));
+    assert!(html.contains("<em>（补充说明）</em>"));
+    assert!(html.contains("<del>《旧版文档》</del>"));
+    assert!(!html.contains('\u{200A}'));
+
+    // 2. Inline code nested inside bold or link must keep outer marks intact.
+    let nested_md = "**配置变更后未及时生效（`src/config.rs`）**：补充说明\n\n[查看 `main.rs` 源码](https://example.com)\n";
+    let nested = ProseEngine::from_markdown(nested_md);
+    let ndoc = nested.doc();
+    let bold_para = ndoc.child(0);
+    let code_in_bold = (0..bold_para.child_count())
+        .map(|i| bold_para.child(i))
+        .find(|n| n.text() == Some("src/config.rs"))
+        .expect("expected inline code text node");
+    assert!(
+        code_in_bold.marks().iter().any(|m| m.ty().name() == "code")
+            && code_in_bold.marks().iter().any(|m| m.ty().name() == "bold"),
+        "inline code inside bold must retain both code and bold marks"
+    );
+    let link_para = ndoc.child(1);
+    let code_in_link = (0..link_para.child_count())
+        .map(|i| link_para.child(i))
+        .find(|n| n.text() == Some("main.rs"))
+        .expect("expected inline code inside link");
+    assert!(
+        code_in_link.marks().iter().any(|m| m.ty().name() == "code")
+            && code_in_link.marks().iter().any(|m| m.ty().name() == "link"),
+        "inline code inside link must retain both code and link marks"
+    );
+}

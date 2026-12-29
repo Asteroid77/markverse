@@ -23,7 +23,9 @@ pub use self::{
     html::{DomParser, ParseOptions},
     html_out::{DomSerializer, HtmlFormat, doc_to_html, fragment_to_html},
     json::{JsonFormat, RewrittenContent, rewrite_unknown_content},
-    markdown::{BlockSpan, MarkdownFormat, MarkdownNames},
+    markdown::{
+        BlockSpan, CJK_FLANKING_SENTINEL, MarkdownFormat, MarkdownNames, preprocess_cjk_flanking,
+    },
     text::{PlainTextFormat, slice_from_text, slice_to_text},
 };
 use super::model::{Node, Schema};

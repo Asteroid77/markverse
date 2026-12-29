@@ -426,19 +426,32 @@ pub fn to_html_with_options(
     let mut active_footnote: Option<(String, String)> = None;
 
     let parser_opts = markdown::options() | Options::ENABLE_FOOTNOTES;
+    let (cjk_pre, cjk_sentinels) = crate::rich_editor::formats::preprocess_cjk_flanking(source);
+    let strip_cjk_sentinel = !cjk_sentinels.is_empty();
     // Coalesce adjacent `Event::Text` chunks (pulldown_cmark splits text at every backslash
     // escape such as `\<kbd>1212\</kbd>` or `\$\$121\$\$` emitted by the visual editor).
     let mut coalesced: Vec<Event<'_>> = Vec::new();
-    for ev in Parser::new_ext(source, parser_opts) {
+    for ev in Parser::new_ext(cjk_pre.as_ref(), parser_opts) {
         if let Event::Text(next) = ev {
+            let next_clean = if strip_cjk_sentinel
+                && next.contains(crate::rich_editor::formats::CJK_FLANKING_SENTINEL)
+            {
+                let cleaned: String = next
+                    .chars()
+                    .filter(|&c| c != crate::rich_editor::formats::CJK_FLANKING_SENTINEL)
+                    .collect();
+                pulldown_cmark::CowStr::Boxed(cleaned.into_boxed_str())
+            } else {
+                next
+            };
             if let Some(Event::Text(prev)) = coalesced.last_mut() {
-                let mut combined = String::with_capacity(prev.len() + next.len());
+                let mut combined = String::with_capacity(prev.len() + next_clean.len());
                 combined.push_str(prev);
-                combined.push_str(&next);
+                combined.push_str(&next_clean);
                 *prev = pulldown_cmark::CowStr::Boxed(combined.into_boxed_str());
                 continue;
             }
-            coalesced.push(Event::Text(next));
+            coalesced.push(Event::Text(next_clean));
         } else {
             coalesced.push(ev);
         }

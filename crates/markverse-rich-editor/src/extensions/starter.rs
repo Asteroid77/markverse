@@ -596,9 +596,8 @@ pub mod marks {
         )
     }
 
-    /// Inline code: it excludes every other mark (`excludes: "_"`), and the
-    /// caret can leave it at its end. Its spec's `extra` has `code: true`
-    /// too, for readers of the earlier form.
+    /// Inline code: allows outer marks like `bold`/`italic`/`strike`/`link` (matching
+    /// CommonMark/GFM), excludes only itself, and the caret can leave it at its end.
     pub fn code() -> (String, MarkSpec) {
         let mut extra = Attrs::new();
         extra.insert("code".into(), Value::Bool(true));
@@ -607,7 +606,7 @@ pub mod marks {
             MarkSpec {
                 to_dom: Some(DomOutputSpec::tag("code").hole()),
                 code: true,
-                excludes: Some("_".into()),
+                excludes: None,
                 exitable: true,
                 parse_dom: vec![ParseRule::tag("code")],
                 extra,

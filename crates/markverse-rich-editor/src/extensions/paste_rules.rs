@@ -115,7 +115,7 @@ fn map_fragment(fragment: &Fragment, rule: &PasteRule, in_code: bool) -> Fragmen
     let mut out = Vec::with_capacity(fragment.child_count());
     for node in fragment.iter() {
         if node.is_text() {
-            if in_code {
+            if in_code || node.marks().iter().any(|m| m.ty().spec().code) {
                 out.push(node.clone());
             } else {
                 out.extend(apply_to_text(node, rule));
@@ -210,8 +210,16 @@ impl PluginSpec for PasteRules {
     }
 
     fn transform_pasted(&self, state: &EditorState, slice: Slice) -> Slice {
-        // Text pasted into code stays as it was (Tiptap skips code too).
-        if state.selection().resolved_from().parent().ty().spec().code {
+        // Text pasted into a code block or inline code mark stays literal.
+        let rfrom = state.selection().resolved_from();
+        if rfrom.parent().ty().spec().code {
+            return slice;
+        }
+        let in_code_mark = state
+            .stored_marks()
+            .map(|ms| ms.iter().any(|m| m.ty().spec().code))
+            .unwrap_or_else(|| rfrom.marks().iter().any(|m| m.ty().spec().code));
+        if in_code_mark {
             return slice;
         }
         apply_paste_rules(&self.rules, slice)
