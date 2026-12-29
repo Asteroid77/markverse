@@ -64,6 +64,37 @@ fn can_open_pair(next: Option<char>) -> bool {
     }
 }
 
+fn is_auto_pair_trigger(ch: char) -> bool {
+    matches!(ch, ' ' | '*' | '`' | '~' | '=')
+        || BRACKET_PAIRS.iter().any(|&(o, c)| o == ch || c == ch)
+}
+
+fn is_escaped_prefix(s: &str) -> bool {
+    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Count unescaped occurrences of `delim` in `s` (matching exact delimiter width
+/// for `*` / `**` / `` ` `` / `~~` / `==`).
+fn count_exact_delims(s: &str, delim: &str) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + delim.len() <= s.len() {
+        if s.as_bytes()[i..].starts_with(delim.as_bytes()) && is_exact_delim_at(s, i, delim) {
+            count += 1;
+            i += delim.len();
+        } else if let Some(ch) = s[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+fn has_odd_delim(s: &str, delim: &str) -> bool {
+    count_exact_delims(s, delim) % 2 == 1
+}
+
 fn is_empty_star_prefix(before: &str) -> bool {
     if !before.ends_with('*') || before.ends_with("**") {
         return false;
@@ -191,6 +222,9 @@ impl ProseEngine {
         let (Some(ch), None) = (chars.next(), chars.next()) else {
             return AutoPairOutcome::Continue;
         };
+        if !is_auto_pair_trigger(ch) {
+            return AutoPairOutcome::Continue;
+        }
         let from = self.state.selection().from();
         let Ok(rpos) = self.state.doc().resolve(from) else {
             return AutoPairOutcome::Continue;
@@ -199,6 +233,9 @@ impl ProseEngine {
             return AutoPairOutcome::Continue;
         }
         let in_code = self.in_code_block();
+        if in_code && !BRACKET_PAIRS.iter().any(|&(o, c)| o == ch || c == ch) {
+            return AutoPairOutcome::Continue;
+        }
         let parent = rpos.parent();
         let full = parent.text_content();
         let byte_pos = pm_offset_to_text_byte(parent, rpos.parent_offset).min(full.len());
@@ -206,9 +243,8 @@ impl ProseEngine {
         let after = &full[byte_pos..];
         let prev_char = before.chars().next_back();
         let next_char = after.chars().next();
-        let escaped = prev_char == Some('\\');
 
-        if escaped {
+        if is_escaped_prefix(before) {
             return AutoPairOutcome::Continue;
         }
 
@@ -247,7 +283,12 @@ impl ProseEngine {
                     return AutoPairOutcome::Continue;
                 }
                 '*' => {
-                    if is_empty_star_prefix(before) && after.starts_with('*') {
+                    if before == "**" && after == "**" {
+                        // Empty `**|**` at start of paragraph + 3rd `*` -> drop both trailing
+                        // `*` so typing `***` forms a clean horizontal rule without a 4th `*`.
+                        self.delete_right_chars(from, 2);
+                        return AutoPairOutcome::Continue;
+                    } else if is_empty_star_prefix(before) && after.starts_with('*') {
                         // `*|*` + `*` -> `**|**`
                         if self.insert_pair_at(from, "**", 1) {
                             return AutoPairOutcome::Handled;
@@ -265,8 +306,12 @@ impl ProseEngine {
                         if self.delete_right_chars(from, 1) {
                             return AutoPairOutcome::Continue;
                         }
-                    } else if can_open_pair(next_char) && prev_char != Some('*') {
-                        // Fresh `*` -> `*|*`
+                    } else if can_open_pair(next_char)
+                        && prev_char != Some('*')
+                        && !has_odd_delim(before, "*")
+                        && !has_odd_delim(before, "**")
+                    {
+                        // Fresh `*` -> `*|*` (skip when manually closing an earlier `*`/`**`).
                         if self.insert_pair_at(from, "**", 1) {
                             return AutoPairOutcome::Handled;
                         }
@@ -291,6 +336,7 @@ impl ProseEngine {
                         }
                     } else if can_open_pair(next_char)
                         && prev_char != Some('`')
+                        && !has_odd_delim(before, "`")
                         && self.insert_pair_at(from, "``", 1)
                     {
                         return AutoPairOutcome::Handled;
@@ -299,7 +345,12 @@ impl ProseEngine {
                 }
                 '~' | '=' => {
                     let double = if ch == '~' { "~~" } else { "==" };
-                    if after.starts_with(double) && prev_char.is_some_and(|c| c != ch) {
+                    if ch == '~' && before == "~~" && after == "~~" {
+                        // Empty `~~|~~` at start of paragraph + 3rd `~` -> drop both trailing
+                        // `~` so typing `~~~` forms a fenced code block without a 4th `~`.
+                        self.delete_right_chars(from, 2);
+                        return AutoPairOutcome::Continue;
+                    } else if after.starts_with(double) && prev_char.is_some_and(|c| c != ch) {
                         // `~~del|~~` + 1st `~` -> `~~del~|~`
                         if self.set_text_selection_raw(from + 1, from + 1) {
                             return AutoPairOutcome::Handled;
@@ -316,8 +367,9 @@ impl ProseEngine {
                     } else if prev_char == Some(ch)
                         && !before.ends_with(double)
                         && can_open_pair(next_char)
+                        && !has_odd_delim(&before[..before.len() - ch.len_utf8()], double)
                     {
-                        // 2nd `~` or `=` -> `~~|~~` / `==|==`
+                        // 2nd `~` or `=` -> `~~|~~` / `==|==` (skip when manually closing).
                         let triple = if ch == '~' { "~~~" } else { "===" };
                         if self.insert_pair_at(from, triple, 1) {
                             return AutoPairOutcome::Handled;
@@ -471,7 +523,7 @@ impl ProseEngine {
         }
 
         let delim_u16 = utf16_len(delim);
-        let prev_rev = self.committed_revision();
+        let pre_doc_size = self.state.doc().content().size();
         // Position caret right before the closing delimiter and commit via InputRule.
         if !self.set_text_selection_raw(close_start, close_start) {
             return None;
@@ -488,7 +540,10 @@ impl ProseEngine {
         self.auto_pairs = prev_auto;
 
         // Only remap target positions if the InputRule actually stripped both delimiters.
-        if self.committed_revision() == prev_rev {
+        // (`committed_revision` always advances from the delete+reinsert above even when
+        // the InputRule does not match, e.g. `(**bold**)`.)
+        let post_doc_size = self.state.doc().content().size();
+        if pre_doc_size.saturating_sub(post_doc_size) < 2 * delim_u16 {
             return None;
         }
         let map_pos = |pos: usize| -> usize {
@@ -572,7 +627,7 @@ fn find_first_matching_delim(s: &str, delim: &str) -> Option<usize> {
 
 fn is_exact_delim_at(s: &str, idx: usize, delim: &str) -> bool {
     let bytes = s.as_bytes();
-    if idx > 0 && bytes[idx - 1] == b'\\' {
+    if is_escaped_prefix(&s[..idx]) {
         return false;
     }
     match delim {
@@ -581,10 +636,25 @@ fn is_exact_delim_at(s: &str, idx: usize, delim: &str) -> bool {
             let next_star = bytes.get(idx + 1) == Some(&b'*');
             !prev_star && !next_star
         }
+        "**" => {
+            let prev_star = idx > 0 && bytes[idx - 1] == b'*';
+            let next_star = bytes.get(idx + 2) == Some(&b'*');
+            !prev_star && !next_star
+        }
         "`" => {
             let prev_bt = idx > 0 && bytes[idx - 1] == b'`';
             let next_bt = bytes.get(idx + 1) == Some(&b'`');
             !prev_bt && !next_bt
+        }
+        "~" | "~~" => {
+            let prev_t = idx > 0 && bytes[idx - 1] == b'~';
+            let next_t = bytes.get(idx + delim.len()) == Some(&b'~');
+            !prev_t && !next_t
+        }
+        "==" => {
+            let prev_eq = idx > 0 && bytes[idx - 1] == b'=';
+            let next_eq = bytes.get(idx + 2) == Some(&b'=');
+            !prev_eq && !next_eq
         }
         _ => true,
     }

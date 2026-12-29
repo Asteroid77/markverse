@@ -1177,15 +1177,21 @@ pub(super) fn selection_rects(rows: &[Row], range: Range<usize>) -> Vec<Bounds<P
             .shape
             .position_for_index(end - row.range.start, row.line_height)
             .unwrap_or_default();
-        let mut y = a.y;
-        while y <= b.y {
-            let x = if y == a.y { a.x } else { px(0.) };
-            let right = if y == b.y { b.x } else { row.shape.width() };
+        let lh = f32::from(row.line_height).max(1.0);
+        let start_row = (f32::from(a.y) / lh).round().max(0.0) as usize;
+        let end_row = (f32::from(b.y) / lh).round().max(0.0) as usize;
+        for visual_row in start_row..=end_row {
+            let y = row.line_height * visual_row as f32;
+            let x = if visual_row == start_row { a.x } else { px(0.) };
+            let right = if visual_row == end_row {
+                b.x
+            } else {
+                row.shape.width()
+            };
             rects.push(Bounds::new(
                 row.origin + point(x, y),
                 size((right - x).max(px(2.)), row.line_height),
             ));
-            y += row.line_height;
         }
     }
     rects

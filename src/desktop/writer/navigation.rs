@@ -94,13 +94,13 @@ impl Writer {
                 let prev_rev = self.prose.committed_revision();
                 self.prose
                     .set_text_selection(if extend { anchor } else { target }, target);
-                self.preferred_x = Some(x);
                 if self.prose.committed_revision() != prev_rev {
                     self.after_prose_edit(window, cx);
                 } else {
                     self.prose_overlay_dirty = true;
                     self.changed(window, cx);
                 }
+                self.preferred_x = Some(x);
                 return;
             }
             self.changed(window, cx);
