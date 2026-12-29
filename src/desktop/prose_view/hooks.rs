@@ -388,13 +388,15 @@ impl Element for ProseTailHook {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) {
         let layout_count = self.layout.borrow().blocks.len();
         let is_virtualized = self.layout.borrow().is_virtualized();
         let last_virtual_scroll_y = self.layout.borrow().last_virtual_scroll_y;
+        let mut need_ime_refresh = false;
         self.writer.update(cx, |writer, cx| {
+            self.layout.borrow_mut().layout_revision = writer.prose.revision();
             let need_overlay_refresh = writer.prose_overlay_dirty;
             writer.prose_overlay_dirty = false;
             let mut scroll_adjusted = false;
@@ -443,6 +445,35 @@ impl Element for ProseTailHook {
                 scroll_adjusted = true;
             }
 
+            if writer.is_prose_mode() && !writer.read_only {
+                let target = writer
+                    .prose
+                    .preedit()
+                    .map(|p| p.from)
+                    .unwrap_or_else(|| writer.prose.selection().head());
+                let current_ime = self
+                    .layout
+                    .borrow()
+                    .ime_bounds_for_pos(target, writer.caret_downstream);
+                let bounds_changed = match (writer.last_ime_bounds, current_ime) {
+                    (Some(prev), Some(cur)) => {
+                        (f32::from(prev.origin.x) - f32::from(cur.origin.x)).abs() > 0.5
+                            || (f32::from(prev.origin.y) - f32::from(cur.origin.y)).abs() > 0.5
+                            || (f32::from(prev.size.height) - f32::from(cur.size.height)).abs()
+                                > 0.5
+                    }
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if writer.ime_bounds_dirty || scroll_adjusted || bounds_changed {
+                    writer.ime_bounds_dirty = false;
+                    if let Some(cur) = current_ime {
+                        writer.last_ime_bounds = Some(cur);
+                    }
+                    need_ime_refresh = true;
+                }
+            }
+
             // When virtualized, ensure programmatic/scrollbar offset changes trigger a window
             // recompute so newly revealed blocks never stay missing until the next user event.
             let needs_virtual_recompute = if is_virtualized {
@@ -457,6 +488,9 @@ impl Element for ProseTailHook {
                 cx.notify();
             }
         });
+        if need_ime_refresh {
+            window.invalidate_character_coordinates();
+        }
     }
 
     fn paint(

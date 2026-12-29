@@ -893,13 +893,14 @@ impl Element for TextBlockElement {
                 .paint(seg.origin, self.line_height, self.align, None, window, cx);
         }
 
-        // 3. Paint IME preedit underline if active inside this block
+        // 3. Paint IME preedit underline if active inside this block (row-by-row across soft wraps)
         if let Some(pre) = preedit
             && pre.to > self.content_start
             && pre.from < self.content_end
         {
             let b_from = pre.from.max(self.content_start) - self.content_start;
             let b_to = pre.to.min(self.content_end) - self.content_start;
+            let lh = f32::from(self.line_height).max(1.0);
             for seg in segs.iter() {
                 if b_to <= seg.u16_range.start || b_from >= seg.u16_range.end {
                     continue;
@@ -907,21 +908,34 @@ impl Element for TextBlockElement {
                 let seg_text = &self.text[seg.byte_range.clone()];
                 let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
                 let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
-                let a = seg
-                    .shape
-                    .position_for_index(u16_to_byte(seg_text, s_u16), self.line_height)
-                    .unwrap_or_default();
-                let b = seg
-                    .shape
-                    .position_for_index(u16_to_byte(seg_text, e_u16), self.line_height)
-                    .unwrap_or_default();
-                window.paint_quad(fill(
-                    Bounds::new(
-                        seg.origin + point(a.x, a.y + self.line_height - px(2.)),
-                        size((b.x - a.x).max(px(4.)), px(1.5)),
-                    ),
-                    rgb(p.accent),
-                ));
+                let a = caret_position_for_index(
+                    &seg.shape,
+                    u16_to_byte(seg_text, s_u16),
+                    self.line_height,
+                    true,
+                );
+                let b = caret_position_for_index(
+                    &seg.shape,
+                    u16_to_byte(seg_text, e_u16),
+                    self.line_height,
+                    false,
+                );
+                let start_row = (f32::from(a.y) / lh).round().max(0.0) as usize;
+                let end_row = (f32::from(b.y) / lh).round().max(0.0) as usize;
+                let seg_width = seg.shape.width().max(px(4.));
+                for row in start_row..=end_row {
+                    let row_y = self.line_height * row as f32;
+                    let x = if row == start_row { a.x } else { px(0.) };
+                    let right = if row == end_row { b.x } else { seg_width };
+                    let width = (right - x).max(px(4.));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            seg.origin + point(x, row_y + self.line_height - px(2.)),
+                            size(width, px(1.5)),
+                        ),
+                        rgb(p.accent),
+                    ));
+                }
             }
         }
 

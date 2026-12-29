@@ -1389,3 +1389,29 @@ fn cjk_fullwidth_punct_emphasis_and_code_inside_bold_or_link_roundtrip() {
         "inline code inside link must retain both code and link marks"
     );
 }
+
+#[test]
+fn set_preedit_deduplicates_identical_frames_without_bumping_revision() {
+    let mut eng = ProseEngine::from_markdown("你好");
+    let r0 = eng.revision();
+    assert!(!eng.set_preedit(""));
+    assert_eq!(eng.revision(), r0);
+
+    assert!(eng.set_preedit("zhongwen"));
+    let r1 = eng.revision();
+    assert!(r1 > r0);
+
+    // Duplicate Wayland preedit frame must be a strict no-op.
+    assert!(!eng.set_preedit("zhongwen"));
+    assert_eq!(eng.revision(), r1);
+
+    // Updating to new text applies normally.
+    assert!(eng.set_preedit("zhongwen'shuru"));
+    let r2 = eng.revision();
+    assert!(r2 > r1);
+
+    // Clearing preedit returns true once, then false if repeated.
+    assert!(eng.set_preedit(""));
+    assert!(eng.preedit().is_none());
+    assert!(!eng.set_preedit(""));
+}

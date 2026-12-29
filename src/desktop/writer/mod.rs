@@ -300,6 +300,8 @@ pub struct Writer {
     last_focused: bool,
     pub(in crate::desktop) caret_placed: bool,
     pub(in crate::desktop) caret_downstream: bool,
+    pub(in crate::desktop) ime_bounds_dirty: bool,
+    pub(in crate::desktop) last_ime_bounds: Option<Bounds<Pixels>>,
     last_typing: Option<(std::time::Instant, u64, usize)>,
     pub(in crate::desktop) copied_code: Option<(usize, std::time::Instant)>,
     /// Per-block opt-out set for code blocks toggled to horizontal scroll (default = soft-wrap).
@@ -444,6 +446,8 @@ impl Writer {
             last_focused: false,
             caret_placed: start_empty,
             caret_downstream: true,
+            ime_bounds_dirty: false,
+            last_ime_bounds: None,
             last_typing: None,
             copied_code: None,
             unwrapped_code_blocks: std::collections::HashSet::new(),

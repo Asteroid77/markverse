@@ -97,7 +97,11 @@ impl EntityInputHandler for Writer {
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_prose_mode() {
-            self.prose.cancel_preedit();
+            if self.prose.preedit().is_some() {
+                self.prose.cancel_preedit();
+                self.caret_downstream = true;
+                self.ime_bounds_dirty = true;
+            }
             if self.slash_resume {
                 self.slash = Some(0);
                 self.slash_resume = false;
@@ -174,6 +178,8 @@ impl EntityInputHandler for Writer {
                 self.prose.set_auto_pairs(self.auto_pairs);
                 self.prose.insert_text(text);
             }
+            self.caret_downstream = true;
+            self.ime_bounds_dirty = true;
             if trigger || self.slash_resume || self.slash.is_some() {
                 self.slash = Some(0);
             }
@@ -234,6 +240,7 @@ impl EntityInputHandler for Writer {
         }
         self.caret_placed = true;
         if self.is_prose_mode() {
+            let mut selection_changed = false;
             if let Some(r) = range
                 && self.prose.preedit().is_none()
                 && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
@@ -243,9 +250,15 @@ impl EntityInputHandler for Writer {
                 let cur = self.prose.selection();
                 if cur.anchor() != a || cur.head() != b {
                     self.prose.set_text_selection(a, b);
+                    selection_changed = true;
                 }
             }
-            self.prose.set_preedit(text);
+            let preedit_changed = self.prose.set_preedit(text);
+            if !preedit_changed && !selection_changed && self.slash.is_none() {
+                return;
+            }
+            self.caret_downstream = true;
+            self.ime_bounds_dirty = true;
             self.slash_resume |= self.slash.is_some();
             self.slash = None;
             self.changed(window, cx);
@@ -268,23 +281,33 @@ impl EntityInputHandler for Writer {
     ) -> Option<Bounds<Pixels>> {
         let fallback = || Bounds::new(bounds.origin, size(px(1.5), px(22.)));
         if self.is_prose_mode() {
+            let layout = self.prose_layout.borrow();
+            let layout_fresh = layout.layout_revision == self.prose.revision();
             let target = if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
                 if let Some(pre) = self.prose.preedit() {
-                    let req = (start + range.start).clamp(start, end);
-                    req.clamp(pre.from, pre.to)
-                } else if range.start > 0 || range.end > 0 {
-                    (start + range.start).clamp(start, end)
+                    if layout_fresh {
+                        let req = (start + range.start).clamp(start, end);
+                        req.clamp(pre.from, pre.to)
+                    } else {
+                        // Layout has not repainted the updated preedit yet; anchor stably at
+                        // `pre.from` and let `ProseTailHook::prepaint` push exact coordinates.
+                        pre.from
+                    }
                 } else {
-                    self.prose.selection().head()
+                    (start + range.start).clamp(start, end)
                 }
             } else {
                 self.prose.selection().head()
             };
-            return self
-                .prose_layout
-                .borrow()
+            if !layout_fresh {
+                self.ime_bounds_dirty = true;
+            }
+            let resolved = layout
                 .ime_bounds_for_pos(target, self.caret_downstream)
-                .or_else(|| Some(fallback()));
+                .or(self.last_ime_bounds)
+                .unwrap_or_else(fallback);
+            self.last_ime_bounds = Some(resolved);
+            return Some(resolved);
         }
         let range = self.editor.byte_range(range);
         self.caret(range.start).or_else(|| Some(fallback()))

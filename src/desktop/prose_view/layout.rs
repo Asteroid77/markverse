@@ -131,6 +131,8 @@ pub(in crate::desktop) struct ProseLayout {
     pub cached_metrics: (f32, f32),
     pub total_blocks: usize,
     pub last_virtual_scroll_y: f32,
+    /// `ProseEngine::revision()` reflected by the current `blocks` geometry.
+    pub layout_revision: u64,
 }
 
 impl ProseLayout {
