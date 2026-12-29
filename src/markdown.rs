@@ -602,7 +602,11 @@ fn code_range(source: &str, full: Range<usize>, language: String) -> Option<Code
         .rfind('\n')
         .map_or(end, |i| i + 1)
         .max(end);
-    let last = source[last_start..trimmed_end].trim();
+    let last = if last_start <= trimmed_end {
+        source[last_start..trimmed_end].trim()
+    } else {
+        ""
+    };
     let closed = last.len() >= count && last.chars().all(|c| c == delimiter);
     let closing = if closed {
         last_start..full.end
@@ -793,5 +797,38 @@ mod tests {
             assert!(proj.styles[0].style.strike, "source={source:?}");
             assert_eq!(proj.styles[0].visible, 0..expected.len());
         }
+    }
+
+    #[test]
+    fn unclosed_fenced_code_block_with_trailing_newline_does_not_panic() {
+        for source in [
+            "```\n",
+            "```\r\n",
+            "```rust\n",
+            "```\n\n",
+            "hello\n```\n",
+            "~~~\n",
+        ] {
+            let doc = Document::new(source);
+            let proj = Projection::new(&doc);
+            assert!(
+                !proj.syntax.codes.is_empty(),
+                "expected code block for {source:?}"
+            );
+            assert!(proj.syntax.codes[0].closing.is_empty());
+        }
+
+        // Exact issue #113 repro: in Source mode, type ``` then press Enter.
+        let mut ed = crate::editing::Editor::new("");
+        ed.set_source_mode(true);
+        ed.insert("```").unwrap();
+        ed.enter().unwrap();
+        assert_eq!(ed.document.source(), "```\n");
+        ed.enter().unwrap();
+        assert_eq!(ed.document.source(), "```\n\n");
+        ed.insert("let x = 1;").unwrap();
+        ed.enter().unwrap();
+        ed.insert("```").unwrap();
+        assert_eq!(ed.document.source(), "```\n\nlet x = 1;\n```");
     }
 }
