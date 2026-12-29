@@ -45,6 +45,32 @@ pub enum MarkmapLayoutMode {
     Balanced,
 }
 
+/// Visual theme/style preset for Markmap nodes and connectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum MarkmapStyle {
+    /// Structured editorial cards with accent root and leaf color bars.
+    #[default]
+    Cards,
+    /// Classic Markmap.js underline branches: frameless text resting on colored
+    /// underlines with hollow junction circles and baseline-to-baseline curves.
+    Underline,
+    /// Modern XMind/MindNode soft-tinted rounded pills with bold branch colors.
+    Pills,
+    /// Clean orthogonal right-angle elbow connectors with restrained monochrome structure.
+    Elbow,
+}
+
+impl MarkmapStyle {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Cards => Self::Underline,
+            Self::Underline => Self::Pills,
+            Self::Pills => Self::Elbow,
+            Self::Elbow => Self::Cards,
+        }
+    }
+}
+
 /// Which side of the root a positioned node lives on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeSide {
@@ -246,6 +272,30 @@ impl MarkmapLayout {
     /// Recompute all cubic Bézier edge endpoints and control points from current node boxes,
     /// automatically selecting left/right attachment faces so curves never cut through text.
     pub fn recompute_edges(&mut self) {
+        self.recompute_edges_for_style(MarkmapStyle::Cards);
+    }
+
+    /// Recompute edge endpoints, control points, and fold-dot anchor heights for the given [`MarkmapStyle`].
+    pub fn recompute_edges_for_style(&mut self, style: MarkmapStyle) {
+        let anchor_y = |n: &LayoutNode| -> f32 {
+            match style {
+                MarkmapStyle::Underline => n.y + n.h - 2.0,
+                MarkmapStyle::Cards | MarkmapStyle::Pills | MarkmapStyle::Elbow => n.y + n.h * 0.5,
+            }
+        };
+        for n in &mut self.nodes {
+            let ay = anchor_y(n);
+            let ux = match n.side {
+                NodeSide::Left => n.x - 5.0,
+                NodeSide::Right | NodeSide::Center => n.x + n.w + 5.0,
+            };
+            if let Some((ref mut fx, ref mut fy)) = n.fold_dot {
+                *fy = ay;
+                if style == MarkmapStyle::Underline {
+                    *fx = ux;
+                }
+            }
+        }
         let id_to_idx: std::collections::HashMap<u64, usize> = self
             .nodes
             .iter()
@@ -262,9 +312,9 @@ impl MarkmapLayout {
                 let c_mid_x = c.x + c.w * 0.5;
                 let go_right = c_mid_x >= p_mid_x;
                 e.x0 = if go_right { p.x + p.w } else { p.x };
-                e.y0 = p.y + p.h * 0.5;
+                e.y0 = anchor_y(p);
                 e.x1 = if go_right { c.x } else { c.x + c.w };
-                e.y1 = c.y + c.h * 0.5;
+                e.y1 = anchor_y(c);
                 let dir = if go_right { 1.0 } else { -1.0 };
                 let bend = (e.x1 - e.x0).abs().max(40.0) * 0.48 * dir;
                 e.cx0 = e.x0 + bend;
@@ -330,6 +380,46 @@ impl MarkmapPalette {
 
     pub fn branch_color(&self, branch_idx: usize) -> u32 {
         self.branches[branch_idx % self.branches.len()]
+    }
+
+    /// Rich 8-color harmonious palette for `MarkmapStyle::Underline`, varying per sub-branch
+    /// just like classic Markmap.js diagrams.
+    pub fn underline_color(&self, node_id: u64, branch_idx: usize, depth: u8) -> u32 {
+        let table: [u32; 8] = if self.dark {
+            [
+                0x60A5FA, // blue
+                0xF59E0B, // amber
+                0x34D399, // green
+                0xF87171, // red
+                0xC084FC, // purple
+                0xD97757, // terracotta
+                0xF472B6, // pink
+                0x2DD4BF, // teal
+            ]
+        } else {
+            [
+                0x2563EB, // blue
+                0xD97706, // orange
+                0x16A34A, // green
+                0xDC2626, // red
+                0x9333EA, // purple
+                0x8B5A3C, // warm brown
+                0xC060A1, // rose
+                0x0D9488, // teal
+            ]
+        };
+        if depth == 0 {
+            return table[0];
+        }
+        let idx = if depth == 1 {
+            (branch_idx + 1) % table.len()
+        } else {
+            ((node_id as usize)
+                .wrapping_add(branch_idx)
+                .wrapping_add(usize::from(depth)))
+                % table.len()
+        };
+        table[idx]
     }
 }
 
@@ -1131,18 +1221,33 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-/// Render a [`MarkmapLayout`] to a clean, self-contained, XSS-safe vector SVG string.
+/// Render a [`MarkmapLayout`] to a clean, self-contained, XSS-safe vector SVG string
+/// using the default [`MarkmapStyle::Cards`] preset.
 pub fn render_markmap_svg(layout: &MarkmapLayout, palette: MarkmapPalette) -> String {
+    render_markmap_svg_with_style(layout, palette, MarkmapStyle::Cards)
+}
+
+/// Render a [`MarkmapLayout`] to a clean, self-contained, XSS-safe vector SVG string
+/// using the selected [`MarkmapStyle`] preset.
+pub fn render_markmap_svg_with_style(
+    layout: &MarkmapLayout,
+    palette: MarkmapPalette,
+    style: MarkmapStyle,
+) -> String {
     use std::fmt::Write as _;
 
+    let mut settled = layout.clone();
+    settled.recompute_edges_for_style(style);
+
     let mut svg = String::with_capacity(4096);
-    let w = layout.width.ceil() as u32;
-    let h = layout.height.ceil() as u32;
+    let w = settled.width.ceil() as u32;
+    let h = settled.height.ceil() as u32;
     let bg_hex = hex_color(palette.bg);
     let surface_hex = hex_color(palette.surface);
     let ink_hex = hex_color(palette.ink);
     let edge_hex = hex_color(palette.edge);
     let accent_hex = hex_color(palette.accent);
+    let muted_hex = hex_color(palette.muted);
 
     let _ = writeln!(
         svg,
@@ -1156,58 +1261,142 @@ pub fn render_markmap_svg(layout: &MarkmapLayout, palette: MarkmapPalette) -> St
         "<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" rx=\"10\" fill=\"{bg_hex}\" />"
     );
 
-    // 1. Cubic Bézier branch connectors
-    for e in &layout.edges {
-        let col = hex_color(palette.branch_color(e.branch_idx));
-        let _ = writeln!(
-            svg,
-            "<path d=\"M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" opacity=\"0.82\" />",
-            e.x0, e.y0, e.cx0, e.cy0, e.cx1, e.cy1, e.x1, e.y1, e.stroke_width
-        );
+    let id_to_node: std::collections::HashMap<u64, &LayoutNode> =
+        settled.nodes.iter().map(|n| (n.id, n)).collect();
+
+    // 1. Branch connectors
+    for e in &settled.edges {
+        let col = match style {
+            MarkmapStyle::Underline => {
+                if let Some(child) = id_to_node.get(&e.child_id) {
+                    hex_color(palette.underline_color(child.id, child.branch_idx, child.depth))
+                } else {
+                    hex_color(palette.branch_color(e.branch_idx))
+                }
+            }
+            MarkmapStyle::Elbow => muted_hex.clone(),
+            MarkmapStyle::Cards | MarkmapStyle::Pills => {
+                hex_color(palette.branch_color(e.branch_idx))
+            }
+        };
+        let stroke_w = match style {
+            MarkmapStyle::Underline => (e.stroke_width * 0.95).clamp(1.4, 2.2),
+            MarkmapStyle::Elbow => 1.5,
+            _ => e.stroke_width,
+        };
+        if style == MarkmapStyle::Elbow {
+            let mid_x = (e.x0 + e.x1) * 0.5;
+            let _ = writeln!(
+                svg,
+                "<path d=\"M {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
+                e.x0, e.y0, mid_x, e.y0, mid_x, e.y1, e.x1, e.y1
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                "<path d=\"M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" opacity=\"0.85\" />",
+                e.x0, e.y0, e.cx0, e.cy0, e.cx1, e.cy1, e.x1, e.y1
+            );
+        }
     }
 
     // 2. Nodes
-    for n in &layout.nodes {
-        let branch_col = hex_color(palette.branch_color(n.branch_idx));
-        match n.depth {
-            0 => {
+    for n in &settled.nodes {
+        let branch_rgb = match style {
+            MarkmapStyle::Underline => palette.underline_color(n.id, n.branch_idx, n.depth),
+            _ => palette.branch_color(n.branch_idx),
+        };
+        let branch_col = hex_color(branch_rgb);
+        match style {
+            MarkmapStyle::Underline => {
+                let uy = n.y + n.h - 2.0;
+                let sw = if n.depth == 0 { 2.4 } else { 1.8 };
                 let _ = writeln!(
                     svg,
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"10\" fill=\"{accent_hex}\" />",
-                    n.x, n.y, n.w, n.h
+                    "<line x1=\"{:.1}\" y1=\"{uy:.1}\" x2=\"{:.1}\" y2=\"{uy:.1}\" stroke=\"{branch_col}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" />",
+                    n.x,
+                    n.x + n.w
                 );
             }
-            1 => {
-                let _ = writeln!(
-                    svg,
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"8\" fill=\"{surface_hex}\" stroke=\"{branch_col}\" stroke-width=\"1.4\" />",
-                    n.x, n.y, n.w, n.h
-                );
-            }
-            _ => {
-                let _ = writeln!(
-                    svg,
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"6\" fill=\"{surface_hex}\" stroke=\"{edge_hex}\" stroke-width=\"1\" />",
-                    n.x, n.y, n.w, n.h
-                );
-                // Subtle colored left/right accent bar
-                let bar_x = if n.side == NodeSide::Left {
-                    n.x + n.w - 3.0
+            MarkmapStyle::Pills => {
+                let rx = if n.lines.len() == 1 {
+                    (n.h * 0.5).min(18.0)
                 } else {
-                    n.x
+                    12.0
                 };
-                let _ = writeln!(
-                    svg,
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"3\" height=\"{:.1}\" rx=\"1.5\" fill=\"{branch_col}\" />",
-                    bar_x,
-                    n.y + 4.0,
-                    (n.h - 8.0).max(4.0)
-                );
+                if n.depth == 0 {
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{rx:.1}\" fill=\"{accent_hex}\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                } else {
+                    let fill_op = if palette.dark { "0.22" } else { "0.13" };
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{rx:.1}\" fill=\"{branch_col}\" fill-opacity=\"{fill_op}\" stroke=\"{branch_col}\" stroke-width=\"1.2\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                }
             }
+            MarkmapStyle::Elbow => {
+                if n.depth == 0 {
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"6\" fill=\"{accent_hex}\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                } else {
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"5\" fill=\"{surface_hex}\" stroke=\"{edge_hex}\" stroke-width=\"1.1\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                }
+            }
+            MarkmapStyle::Cards => match n.depth {
+                0 => {
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"10\" fill=\"{accent_hex}\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                }
+                1 => {
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"8\" fill=\"{surface_hex}\" stroke=\"{branch_col}\" stroke-width=\"1.4\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"6\" fill=\"{surface_hex}\" stroke=\"{edge_hex}\" stroke-width=\"1\" />",
+                        n.x, n.y, n.w, n.h
+                    );
+                    let bar_x = if n.side == NodeSide::Left {
+                        n.x + n.w - 3.0
+                    } else {
+                        n.x
+                    };
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"3\" height=\"{:.1}\" rx=\"1.5\" fill=\"{branch_col}\" />",
+                        bar_x,
+                        n.y + 4.0,
+                        (n.h - 8.0).max(4.0)
+                    );
+                }
+            },
         }
 
         let (_, _, pad_x, pad_y, _) = node_style_metrics(n.depth);
-        let text_fill = if n.depth == 0 { "#ffffff" } else { &ink_hex };
+        let text_fill = if n.depth == 0 && style != MarkmapStyle::Underline {
+            "#ffffff"
+        } else {
+            &ink_hex
+        };
         let weight = if n.depth <= 1 { "600" } else { "400" };
         let mut text_x = n.x + pad_x;
 
@@ -1244,15 +1433,20 @@ pub fn render_markmap_svg(layout: &MarkmapLayout, palette: MarkmapPalette) -> St
             );
         }
 
-        if let Some((fx, fy)) = n.fold_dot
-            && n.collapsed
-        {
-            let _ = writeln!(
-                svg,
-                "<circle cx=\"{fx:.1}\" cy=\"{fy:.1}\" r=\"7.5\" fill=\"{branch_col}\" /><text x=\"{fx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"9.5\" font-weight=\"600\" fill=\"#ffffff\">{}</text>",
-                fy + 3.2,
-                n.hidden_count.min(99)
-            );
+        if let Some((fx, fy)) = n.fold_dot {
+            if n.collapsed {
+                let _ = writeln!(
+                    svg,
+                    "<circle cx=\"{fx:.1}\" cy=\"{fy:.1}\" r=\"7.5\" fill=\"{branch_col}\" /><text x=\"{fx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"9.5\" font-weight=\"600\" fill=\"#ffffff\">{}</text>",
+                    fy + 3.2,
+                    n.hidden_count.min(99)
+                );
+            } else if style == MarkmapStyle::Underline {
+                let _ = writeln!(
+                    svg,
+                    "<circle cx=\"{fx:.1}\" cy=\"{fy:.1}\" r=\"4.5\" fill=\"{bg_hex}\" stroke=\"{branch_col}\" stroke-width=\"1.6\" />"
+                );
+            }
         }
     }
 

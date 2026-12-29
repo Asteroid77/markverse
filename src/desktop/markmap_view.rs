@@ -3,8 +3,8 @@
 
 use super::{assets::icon, theme::Palette, writer::Writer};
 use crate::markmap::{
-    LayoutNode, MarkmapLayout, MarkmapLayoutMode, MarkmapPalette, NodeSide, layout_markmap,
-    parse_markmap_tree, render_markmap_markdown_svg, render_markmap_svg,
+    LayoutNode, MarkmapLayout, MarkmapLayoutMode, MarkmapPalette, MarkmapStyle, NodeSide,
+    layout_markmap, parse_markmap_tree, render_markmap_markdown_svg, render_markmap_svg_with_style,
 };
 use crate::preferences::UiLanguage;
 use gpui_kit::{
@@ -303,6 +303,7 @@ pub(super) struct MarkmapView {
     doc_title: String,
     markdown: String,
     layout_mode: MarkmapLayoutMode,
+    style: MarkmapStyle,
     max_depth: Option<u8>,
     collapsed: HashSet<u64>,
     layout: MarkmapLayout,
@@ -333,6 +334,7 @@ impl MarkmapView {
             doc_title: String::new(),
             markdown: String::new(),
             layout_mode: MarkmapLayoutMode::Right,
+            style: MarkmapStyle::Cards,
             max_depth: None,
             collapsed: HashSet::new(),
             layout,
@@ -409,12 +411,14 @@ impl MarkmapView {
     fn compute_animated_layout(&self) -> (MarkmapLayout, HashMap<u64, f32>, bool) {
         let mut target = self.layout.with_node_offsets(&self.node_offsets);
         let Some(anim) = &self.layout_anim else {
+            target.recompute_edges_for_style(self.style);
             return (target, HashMap::new(), false);
         };
         let elapsed = anim.started_at.elapsed().as_secs_f32();
         let dur = anim.duration.as_secs_f32().max(0.001);
         let raw_t = (elapsed / dur).clamp(0.0, 1.0);
         if raw_t >= 1.0 {
+            target.recompute_edges_for_style(self.style);
             return (target, HashMap::new(), false);
         }
         // Quartic ease-out matching Writer's smooth navigation curve.
@@ -466,7 +470,7 @@ impl MarkmapView {
                 opacities.insert(n.id, fade_in);
             }
         }
-        target.recompute_edges();
+        target.recompute_edges_for_style(self.style);
         (target, opacities, true)
     }
 
@@ -688,9 +692,13 @@ impl MarkmapView {
         self.layout_anim = Some(anim);
     }
 
+    fn cycle_style(&mut self) {
+        self.style = self.style.next();
+    }
+
     fn current_svg(&self) -> String {
         let effective = self.layout.with_node_offsets(&self.node_offsets);
-        render_markmap_svg(&effective, markmap_palette_from(self.palette))
+        render_markmap_svg_with_style(&effective, markmap_palette_from(self.palette), self.style)
     }
 }
 
@@ -805,11 +813,17 @@ impl Render for MarkmapView {
             window.request_animation_frame();
         }
         let edges = effective_layout.edges.clone();
+        let style = self.style;
         let zoom = self.zoom;
         let pan = self.pan;
         let edge_opacities = node_opacities.clone();
+        let child_colors: HashMap<u64, u32> = effective_layout
+            .nodes
+            .iter()
+            .map(|n| (n.id, mp.underline_color(n.id, n.branch_idx, n.depth)))
+            .collect();
 
-        // Layer 1: Smooth cubic Bézier connectors painted natively on GPU via PathBuilder.
+        // Layer 1: Smooth cubic Bézier (or orthogonal elbow) connectors painted natively on GPU.
         let edge_canvas = canvas(
             move |bounds, _, _| {
                 bounds_probe_cell.set(bounds);
@@ -819,18 +833,47 @@ impl Render for MarkmapView {
                 let ox = f32::from(bounds.origin.x + pan.x);
                 let oy = f32::from(bounds.origin.y + pan.y);
                 for e in &edges {
-                    let mut builder = PathBuilder::stroke(px((e.stroke_width * zoom).max(1.0)));
-                    builder.move_to(point(px(ox + e.x0 * zoom), px(oy + e.y0 * zoom)));
-                    builder.cubic_bezier_to(
-                        point(px(ox + e.x1 * zoom), px(oy + e.y1 * zoom)),
-                        point(px(ox + e.cx0 * zoom), px(oy + e.cy0 * zoom)),
-                        point(px(ox + e.cx1 * zoom), px(oy + e.cy1 * zoom)),
-                    );
+                    let sw = match style {
+                        MarkmapStyle::Underline => (e.stroke_width * 0.95).clamp(1.4, 2.2),
+                        MarkmapStyle::Elbow => 1.5,
+                        _ => e.stroke_width,
+                    };
+                    let mut builder = PathBuilder::stroke(px((sw * zoom).max(1.0)));
+                    let p0 = point(px(ox + e.x0 * zoom), px(oy + e.y0 * zoom));
+                    let p1 = point(px(ox + e.x1 * zoom), px(oy + e.y1 * zoom));
+                    builder.move_to(p0);
+                    if style == MarkmapStyle::Elbow {
+                        let mx = ox + (e.x0 + e.x1) * 0.5 * zoom;
+                        builder.line_to(point(px(mx), p0.y));
+                        builder.line_to(point(px(mx), p1.y));
+                        builder.line_to(p1);
+                    } else {
+                        builder.cubic_bezier_to(
+                            p1,
+                            point(px(ox + e.cx0 * zoom), px(oy + e.cy0 * zoom)),
+                            point(px(ox + e.cx1 * zoom), px(oy + e.cy1 * zoom)),
+                        );
+                    }
                     if let Ok(path) = builder.build() {
                         let fade = edge_opacities.get(&e.child_id).copied().unwrap_or(1.0);
+                        let raw_rgb = match style {
+                            MarkmapStyle::Underline => child_colors
+                                .get(&e.child_id)
+                                .copied()
+                                .unwrap_or_else(|| mp.branch_color(e.branch_idx)),
+                            MarkmapStyle::Elbow => p.muted,
+                            MarkmapStyle::Cards | MarkmapStyle::Pills => {
+                                mp.branch_color(e.branch_idx)
+                            }
+                        };
+                        let alpha = if style == MarkmapStyle::Elbow {
+                            0.65
+                        } else {
+                            0.85
+                        };
                         let col = Hsla {
-                            a: 0.82 * fade,
-                            ..rgb(mp.branch_color(e.branch_idx)).into()
+                            a: alpha * fade,
+                            ..rgb(raw_rgb).into()
                         };
                         window.paint_path(path, col);
                     }
@@ -848,6 +891,7 @@ impl Render for MarkmapView {
             nodes_layer = nodes_layer.child(render_node_element(
                 idx,
                 n,
+                style,
                 zoom,
                 pan,
                 p,
@@ -887,6 +931,52 @@ impl Render for MarkmapView {
         let layout_label = match self.layout_mode {
             MarkmapLayoutMode::Right => s.layout_right,
             MarkmapLayoutMode::Balanced => s.layout_balanced,
+        };
+        let (style_label, style_tip) = match (self.language, self.style) {
+            (UiLanguage::ZhCn, MarkmapStyle::Cards) => {
+                ("卡片", "切换样式：卡片 / 线条 / 彩块 / 折线")
+            }
+            (UiLanguage::ZhCn, MarkmapStyle::Underline) => {
+                ("线条", "切换样式：卡片 / 线条 / 彩块 / 折线")
+            }
+            (UiLanguage::ZhCn, MarkmapStyle::Pills) => {
+                ("彩块", "切换样式：卡片 / 线条 / 彩块 / 折线")
+            }
+            (UiLanguage::ZhCn, MarkmapStyle::Elbow) => {
+                ("折线", "切换样式：卡片 / 线条 / 彩块 / 折线")
+            }
+            (UiLanguage::ZhTw, MarkmapStyle::Cards) => {
+                ("卡片", "切換樣式：卡片 / 線條 / 彩塊 / 折線")
+            }
+            (UiLanguage::ZhTw, MarkmapStyle::Underline) => {
+                ("線條", "切換樣式：卡片 / 線條 / 彩塊 / 折線")
+            }
+            (UiLanguage::ZhTw, MarkmapStyle::Pills) => {
+                ("彩塊", "切換樣式：卡片 / 線條 / 彩塊 / 折線")
+            }
+            (UiLanguage::ZhTw, MarkmapStyle::Elbow) => {
+                ("折線", "切換樣式：卡片 / 線條 / 彩塊 / 折線")
+            }
+            (UiLanguage::Ja, MarkmapStyle::Cards) => ("カード", "スタイル切替"),
+            (UiLanguage::Ja, MarkmapStyle::Underline) => ("ライン", "スタイル切替"),
+            (UiLanguage::Ja, MarkmapStyle::Pills) => ("ピル", "スタイル切替"),
+            (UiLanguage::Ja, MarkmapStyle::Elbow) => ("折れ線", "スタイル切替"),
+            (UiLanguage::Ko, MarkmapStyle::Cards) => ("카드", "스타일 전환"),
+            (UiLanguage::Ko, MarkmapStyle::Underline) => ("라인", "스타일 전환"),
+            (UiLanguage::Ko, MarkmapStyle::Pills) => ("필", "스타일 전환"),
+            (UiLanguage::Ko, MarkmapStyle::Elbow) => ("직각선", "스타일 전환"),
+            (UiLanguage::En, MarkmapStyle::Cards) => {
+                ("Cards", "Switch Style: Cards / Line / Pills / Elbow")
+            }
+            (UiLanguage::En, MarkmapStyle::Underline) => {
+                ("Line", "Switch Style: Cards / Line / Pills / Elbow")
+            }
+            (UiLanguage::En, MarkmapStyle::Pills) => {
+                ("Pills", "Switch Style: Cards / Line / Pills / Elbow")
+            }
+            (UiLanguage::En, MarkmapStyle::Elbow) => {
+                ("Elbow", "Switch Style: Cards / Line / Pills / Elbow")
+            }
         };
 
         div()
@@ -1188,7 +1278,7 @@ impl Render for MarkmapView {
                                 ))
                                 // Divider
                                 .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(fp.edge)))
-                                // Layout mode toggle
+                                // Layout mode & style toggles
                                 .child(
                                     Button::new("mm-layout-mode")
                                         .cursor_pointer()
@@ -1201,6 +1291,29 @@ impl Render for MarkmapView {
                                         .label(layout_label)
                                         .on_click(cx.listener(|this, _, _, c| {
                                             this.toggle_layout_mode();
+                                            c.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mm-style-mode")
+                                        .cursor_pointer()
+                                        .ghost()
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(fp.ink))
+                                        .tooltip(style_tip)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(icon("appearance").with_size(px(12.)))
+                                                .child(style_label),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, c| {
+                                            this.cycle_style();
                                             c.notify();
                                         })),
                                 )
@@ -1262,6 +1375,7 @@ impl Render for MarkmapView {
 fn render_node_element(
     idx: usize,
     n: &LayoutNode,
+    style: MarkmapStyle,
     zoom: f32,
     pan: Point<Pixels>,
     p: Palette,
@@ -1271,7 +1385,10 @@ fn render_node_element(
     node_opacity: f32,
     cx: &mut Context<MarkmapView>,
 ) -> AnyElement {
-    let branch_col = mp.branch_color(n.branch_idx);
+    let branch_col = match style {
+        MarkmapStyle::Underline => mp.underline_color(n.id, n.branch_idx, n.depth),
+        _ => mp.branch_color(n.branch_idx),
+    };
     let node_id = n.id;
     let node_depth = n.depth;
     let source_line = n.source_line;
@@ -1282,25 +1399,73 @@ fn render_node_element(
     let fs = (n.font_size * zoom).clamp(7.0, 32.0);
     let lh = (n.line_height * zoom).clamp(9.0, 44.0);
 
-    let (bg_col, border_col, text_col, radius) = match n.depth {
-        0 => (
-            rgb(p.accent),
-            rgb(p.accent),
-            rgb(0xFFFFFF),
-            px((10.0 * zoom).clamp(4.0, 14.0)),
+    let is_underline = style == MarkmapStyle::Underline;
+    let (bg_col, border_col, text_col, radius): (Hsla, Hsla, Hsla, Pixels) = match style {
+        MarkmapStyle::Underline => (
+            transparent_black(),
+            rgb(branch_col).into(),
+            rgb(p.ink).into(),
+            px(0.),
         ),
-        1 => (
-            rgb(p.rail),
-            rgb(branch_col),
-            rgb(p.ink),
-            px((8.0 * zoom).clamp(3.0, 12.0)),
-        ),
-        _ => (
-            rgb(p.rail),
-            rgb(if selected { branch_col } else { p.edge }),
-            rgb(p.ink),
-            px((6.0 * zoom).clamp(3.0, 10.0)),
-        ),
+        MarkmapStyle::Pills => {
+            let r = if n.lines.len() == 1 {
+                px(((n.h * 0.5) * zoom).clamp(6.0, 22.0))
+            } else {
+                px((12.0 * zoom).clamp(5.0, 16.0))
+            };
+            if n.depth == 0 {
+                (
+                    rgb(p.accent).into(),
+                    rgb(p.accent).into(),
+                    rgb(0xFFFFFF).into(),
+                    r,
+                )
+            } else {
+                let tint = Hsla {
+                    a: if p.dark { 0.22 } else { 0.13 },
+                    ..rgb(branch_col).into()
+                };
+                (tint, rgb(branch_col).into(), rgb(p.ink).into(), r)
+            }
+        }
+        MarkmapStyle::Elbow => {
+            let r = px((5.0 * zoom).clamp(3.0, 8.0));
+            if n.depth == 0 {
+                (
+                    rgb(p.accent).into(),
+                    rgb(p.accent).into(),
+                    rgb(0xFFFFFF).into(),
+                    r,
+                )
+            } else {
+                (
+                    rgb(p.rail).into(),
+                    rgb(if selected { p.accent } else { p.edge }).into(),
+                    rgb(p.ink).into(),
+                    r,
+                )
+            }
+        }
+        MarkmapStyle::Cards => match n.depth {
+            0 => (
+                rgb(p.accent).into(),
+                rgb(p.accent).into(),
+                rgb(0xFFFFFF).into(),
+                px((10.0 * zoom).clamp(4.0, 14.0)),
+            ),
+            1 => (
+                rgb(p.rail).into(),
+                rgb(branch_col).into(),
+                rgb(p.ink).into(),
+                px((8.0 * zoom).clamp(3.0, 12.0)),
+            ),
+            _ => (
+                rgb(p.rail).into(),
+                rgb(if selected { branch_col } else { p.edge }).into(),
+                rgb(p.ink).into(),
+                px((6.0 * zoom).clamp(3.0, 10.0)),
+            ),
+        },
     };
 
     let mut text_col_div = div()
@@ -1311,8 +1476,10 @@ fn render_node_element(
         .justify_center()
         .text_size(px(fs))
         .line_height(px(lh))
-        .font_weight(if n.depth <= 1 {
+        .font_weight(if n.depth <= 1 && !is_underline {
             FontWeight::SEMIBOLD
+        } else if n.depth == 0 {
+            FontWeight::MEDIUM
         } else {
             FontWeight::NORMAL
         })
@@ -1337,18 +1504,43 @@ fn render_node_element(
         .px(px(pad_x))
         .rounded(radius)
         .bg(bg_col)
-        .border_1()
-        .border_color(if selected || is_dragging {
-            rgb(branch_col)
-        } else {
-            border_col
+        .when(is_underline, |d| {
+            d.border_b_2()
+                .border_color(rgb(branch_col))
+                .when(selected || is_dragging, |s| {
+                    s.bg(Hsla {
+                        a: if p.dark { 0.18 } else { 0.10 },
+                        ..rgb(branch_col).into()
+                    })
+                    .rounded_t(px(4.))
+                })
+        })
+        .when(!is_underline, |d| {
+            d.border_1().border_color(if selected || is_dragging {
+                rgb(branch_col).into()
+            } else {
+                border_col
+            })
         })
         .opacity(node_opacity)
-        .when(is_dragging, |d| d.shadow_md().cursor_grabbing())
+        .when(is_dragging, |d| {
+            d.when(!is_underline, |s| s.shadow_md()).cursor_grabbing()
+        })
         .when(!is_dragging, |d| {
             d.cursor_pointer()
-                .when(n.depth == 0, |r| r.shadow_sm())
-                .hover(move |s| s.border_color(rgb(branch_col)).shadow_sm())
+                .when(n.depth == 0 && !is_underline, |r| r.shadow_sm())
+                .when(!is_underline, |r| {
+                    r.hover(move |s| s.border_color(rgb(branch_col)).shadow_sm())
+                })
+                .when(is_underline, |r| {
+                    r.hover(move |s| {
+                        s.bg(Hsla {
+                            a: if p.dark { 0.14 } else { 0.08 },
+                            ..rgb(branch_col).into()
+                        })
+                        .rounded_t(px(4.))
+                    })
+                })
         })
         .flex()
         .items_center()
@@ -1380,7 +1572,7 @@ fn render_node_element(
                 }
             }),
         )
-        .when(n.depth >= 2, |d| {
+        .when(style == MarkmapStyle::Cards && n.depth >= 2, |d| {
             let bar = div()
                 .absolute()
                 .top(px(4.0 * zoom))
