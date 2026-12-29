@@ -180,7 +180,7 @@ jobs:
   publish-release:
     name: Publish Fork GitHub Release
     needs: [verify, package]
-    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.package.result == 'success' || needs.package.result == 'failure') }}
+    if: ${{ always() && !cancelled() && needs.verify.result == 'success' && (needs.package.result == 'success' || needs.package.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
