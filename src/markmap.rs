@@ -185,7 +185,9 @@ impl MarkmapLayout {
             }
         }
 
-        // 2. Smart sibling subtree anti-overlap pass (bottom-up by depth).
+        // 1b. Outgoing-side horizontal constraint (top-down by depth):
+        //     non-root branches always stay on the outgoing side of their parent's `○`
+        //     junction so dragging never makes a child collide with its parent's incoming edge.
         let mut children_of: std::collections::HashMap<usize, Vec<usize>> =
             std::collections::HashMap::new();
         for (idx, n) in out.nodes.iter().enumerate() {
@@ -195,13 +197,6 @@ impl MarkmapLayout {
                 children_of.entry(pidx).or_default().push(idx);
             }
         }
-
-        let mut parent_indices: Vec<usize> = children_of
-            .iter()
-            .filter_map(|(&pidx, kids)| (kids.len() >= 2).then_some(pidx))
-            .collect();
-        // Process deepest parents first so inner subtree bounds settle before outer siblings.
-        parent_indices.sort_by(|&a, &b| out.nodes[b].depth.cmp(&out.nodes[a].depth));
 
         let collect_subtree = |root_idx: usize,
                                children_map: &std::collections::HashMap<usize, Vec<usize>>|
@@ -216,6 +211,57 @@ impl MarkmapLayout {
             }
             result
         };
+
+        let mut order_top_down: Vec<usize> = (0..out.nodes.len()).collect();
+        order_top_down.sort_by_key(|&i| out.nodes[i].depth);
+        for idx in order_top_down {
+            let Some(pid) = out.nodes[idx].parent_id else {
+                continue;
+            };
+            let Some(&pidx) = id_to_idx.get(&pid) else {
+                continue;
+            };
+            // Only constrain children of non-root parents (root may branch left & right).
+            if out.nodes[pidx].depth == 0 {
+                continue;
+            }
+            let p_side = out.nodes[pidx].side;
+            let p_x = out.nodes[pidx].x;
+            let p_w = out.nodes[pidx].w;
+            let c_x = out.nodes[idx].x;
+            let c_w = out.nodes[idx].w;
+            let shift_x = match p_side {
+                NodeSide::Left => {
+                    let max_right = p_x - 28.0;
+                    if c_x + c_w > max_right {
+                        max_right - (c_x + c_w)
+                    } else {
+                        0.0
+                    }
+                }
+                NodeSide::Right | NodeSide::Center => {
+                    let min_left = p_x + p_w + 28.0;
+                    if c_x < min_left { min_left - c_x } else { 0.0 }
+                }
+            };
+            if shift_x != 0.0 {
+                for m in collect_subtree(idx, &children_of) {
+                    let n = &mut out.nodes[m];
+                    n.x += shift_x;
+                    if let Some((ref mut fx, _)) = n.fold_dot {
+                        *fx += shift_x;
+                    }
+                }
+            }
+        }
+
+        // 2. Smart sibling subtree anti-overlap pass (bottom-up by depth).
+        let mut parent_indices: Vec<usize> = children_of
+            .iter()
+            .filter_map(|(&pidx, kids)| (kids.len() >= 2).then_some(pidx))
+            .collect();
+        // Process deepest parents first so inner subtree bounds settle before outer siblings.
+        parent_indices.sort_by(|&a, &b| out.nodes[b].depth.cmp(&out.nodes[a].depth));
 
         for pidx in parent_indices {
             let mut kids = children_of[&pidx].clone();
@@ -277,6 +323,64 @@ impl MarkmapLayout {
 
     /// Recompute edge endpoints, control points, and fold-dot anchor heights for the given [`MarkmapStyle`].
     pub fn recompute_edges_for_style(&mut self, style: MarkmapStyle) {
+        let id_to_idx: std::collections::HashMap<u64, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+
+        // In `Underline` style, align single-child / middle-child baselines dead-level with
+        // their parent's underline when heights differ slightly (e.g. root vs level-1 font size),
+        // keeping horizontal chains razor-straight instead of having a slight 4px wiggle.
+        if style == MarkmapStyle::Underline {
+            let mut children_of: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, n) in self.nodes.iter().enumerate() {
+                if let Some(pid) = n.parent_id
+                    && let Some(&pidx) = id_to_idx.get(&pid)
+                {
+                    children_of.entry(pidx).or_default().push(idx);
+                }
+            }
+            let mut top_down: Vec<usize> = (0..self.nodes.len()).collect();
+            top_down.sort_by_key(|&i| self.nodes[i].depth);
+            for pidx in top_down {
+                let Some(kids) = children_of.get(&pidx) else {
+                    continue;
+                };
+                if kids.is_empty() {
+                    continue;
+                }
+                let p_uy = self.nodes[pidx].y + self.nodes[pidx].h - 1.0;
+                // Align single child, or center child of an odd-numbered sibling group.
+                let ref_kid = if kids.len() == 1 {
+                    Some(kids[0])
+                } else if kids.len() % 2 == 1 {
+                    Some(kids[kids.len() / 2])
+                } else {
+                    None
+                };
+                if let Some(kidx) = ref_kid {
+                    let k_uy = self.nodes[kidx].y + self.nodes[kidx].h - 1.0;
+                    let delta = p_uy - k_uy;
+                    // Only correct small layout height mismatches (never fight intentional drags).
+                    if delta.abs() > 0.1 && delta.abs() <= 18.0 {
+                        let mut stack: Vec<usize> = kids.clone();
+                        while let Some(cur) = stack.pop() {
+                            self.nodes[cur].y += delta;
+                            if let Some((_, ref mut fy)) = self.nodes[cur].fold_dot {
+                                *fy += delta;
+                            }
+                            if let Some(grandkids) = children_of.get(&cur) {
+                                stack.extend(grandkids.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let anchor_y = |n: &LayoutNode| -> f32 {
             match style {
                 MarkmapStyle::Underline => n.y + n.h - 1.0,
@@ -296,21 +400,19 @@ impl MarkmapLayout {
                 }
             }
         }
-        let id_to_idx: std::collections::HashMap<u64, usize> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.id, i))
-            .collect();
         for e in &mut self.edges {
             if let (Some(&pidx), Some(&cidx)) =
                 (id_to_idx.get(&e.parent_id), id_to_idx.get(&e.child_id))
             {
                 let p = &self.nodes[pidx];
                 let c = &self.nodes[cidx];
-                let p_mid_x = p.x + p.w * 0.5;
-                let c_mid_x = c.x + c.w * 0.5;
-                let go_right = c_mid_x >= p_mid_x;
+                // Non-root parents always exit from their dedicated outgoing `○` side;
+                // only root (`depth == 0`) adapts left/right dynamically.
+                let go_right = if p.depth >= 1 {
+                    p.side != NodeSide::Left
+                } else {
+                    (c.x + c.w * 0.5) >= (p.x + p.w * 0.5)
+                };
                 e.x0 = if go_right { p.x + p.w } else { p.x };
                 e.y0 = anchor_y(p);
                 e.x1 = if go_right { c.x } else { c.x + c.w };
