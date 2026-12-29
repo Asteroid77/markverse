@@ -178,7 +178,11 @@ impl EntityInputHandler for Writer {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preedit_anchor_bounds = None;
         if self.is_prose_mode() {
-            self.prose.cancel_preedit();
+            if self.prose.preedit().is_some() {
+                self.prose.cancel_preedit();
+                self.caret_downstream = true;
+                self.ime_coords_dirty = true;
+            }
             if self.slash_resume {
                 self.slash = Some(0);
                 self.slash_resume = false;
@@ -257,6 +261,8 @@ impl EntityInputHandler for Writer {
                 self.prose.set_auto_pairs(self.auto_pairs);
                 self.prose.insert_text(text);
             }
+            self.caret_downstream = true;
+            self.ime_coords_dirty = true;
             if trigger || self.slash_resume || self.slash.is_some() {
                 self.slash = Some(0);
             }
@@ -318,17 +324,8 @@ impl EntityInputHandler for Writer {
         self.caret_placed = true;
         self.caret_downstream = true;
         if self.is_prose_mode() {
-            // Wayland compositors (e.g. KWin + fcitx5) often re-emit identical
-            // `preedit_string` frames; skip redundant `changed()` / `reveal` work.
-            if !text.is_empty()
-                && self
-                    .prose
-                    .preedit()
-                    .is_some_and(|p| p.text == text && self.prose.selection().head() == p.to)
-            {
-                return;
-            }
             let starting_preedit = self.prose.preedit().is_none();
+            let mut selection_changed = false;
             if let Some(r) = range
                 && starting_preedit
                 && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
@@ -338,6 +335,7 @@ impl EntityInputHandler for Writer {
                 let cur = self.prose.selection();
                 if cur.anchor() != a || cur.head() != b {
                     self.prose.set_text_selection(a, b);
+                    selection_changed = true;
                 }
             }
             if starting_preedit && !text.is_empty() {
@@ -361,7 +359,12 @@ impl EntityInputHandler for Writer {
             } else if text.is_empty() {
                 self.preedit_anchor_bounds = None;
             }
-            self.prose.set_preedit(text);
+            let preedit_changed = self.prose.set_preedit(text);
+            if !preedit_changed && !selection_changed && self.slash.is_none() {
+                return;
+            }
+            self.caret_downstream = true;
+            self.ime_coords_dirty = true;
             self.slash_resume |= self.slash.is_some();
             self.slash = None;
             self.changed(window, cx);

@@ -26,20 +26,22 @@ pub(super) struct PreeditSaved {
 
 impl ProseEngine {
     /// Stage IME composition text without polluting undo history until committed.
-    pub fn set_preedit(&mut self, text: &str) {
+    ///
+    /// Returns `true` when the preedit or selection actually changed; returns `false`
+    /// for duplicate no-op frames (common on Wayland `zwp_text_input_v3`).
+    pub fn set_preedit(&mut self, text: &str) -> bool {
         if text.is_empty() {
+            if self.preedit.is_none() {
+                return false;
+            }
             self.cancel_preedit();
-            return;
+            return true;
         }
-        // Wayland compositors (e.g. KWin + fcitx5) frequently re-emit identical
-        // `preedit_string` frames; skip redundant document transactions so we
-        // don't bump `revision()` or trigger needless relayouts mid-composition.
-        if self
-            .preedit
-            .as_ref()
-            .is_some_and(|prev| prev.text == text && self.state.selection().head() == prev.to)
-        {
-            return;
+        if let Some(prev) = self.preedit.as_ref() {
+            let sel = self.state.selection();
+            if prev.text == text && sel.anchor() == prev.to && sel.head() == prev.to {
+                return false;
+            }
         }
         if let Some(prev) = self.preedit.take() {
             let mut tr = self.state.tr();
@@ -66,10 +68,10 @@ impl ProseEngine {
                     to: new_to,
                     text: text.to_owned(),
                 });
-            } else {
-                self.preedit = Some(prev);
+                return true;
             }
-            return;
+            self.preedit = Some(prev);
+            return false;
         }
         if self.preedit.is_none() && self.should_commit_reveal_before_insert(text) {
             self.commit_inline_reveal();
@@ -113,7 +115,9 @@ impl ProseEngine {
                 doc_before,
                 reveal_to_before,
             });
+            return true;
         }
+        false
     }
 
     /// Commit IME composition text as a single undoable input transaction.

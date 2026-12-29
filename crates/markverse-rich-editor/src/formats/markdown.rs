@@ -433,6 +433,281 @@ fn collect_definitions(
     found
 }
 
+/// Hair Space (`U+200A`, Unicode category `Zs`) used transiently as a CommonMark
+/// whitespace flanking sentinel around CJK fullwidth punctuation delimiters
+/// (e.g. `这里**「示例」**后面`), then stripped from parsed text nodes without
+/// mutating the user's underlying Markdown bytes.
+pub const CJK_FLANKING_SENTINEL: char = '\u{200A}';
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn is_cjk_fullwidth_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '—'
+            | '…'
+            | '·'
+    )
+}
+
+/// Insert transient [`CJK_FLANKING_SENTINEL`] markers in memory so CommonMark §6.2
+/// recognizes `**` / `*` / `~~` wrapping CJK fullwidth punctuation adjacent to CJK
+/// characters (e.g. `这里**「示例」**后面`), while skipping fenced code blocks,
+/// inline code spans, math spans, HTML tags, and link destinations.
+///
+/// Returns `(preprocessed_text, inserted_byte_offsets_in_output)`.
+pub fn preprocess_cjk_flanking(input: &str) -> (std::borrow::Cow<'_, str>, Vec<usize>) {
+    if input.contains(CJK_FLANKING_SENTINEL)
+        || (!input.contains('*') && !input.contains('~'))
+        || !input.chars().any(is_cjk_fullwidth_punct)
+    {
+        return (std::borrow::Cow::Borrowed(input), Vec::new());
+    }
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 32);
+    let mut inserted: Vec<usize> = Vec::new();
+    let mut open_delims: Vec<(u8, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut in_fence: Option<(u8, usize)> = None;
+
+    while i < len {
+        // Track fenced code blocks (` ``` ` / ` ~~~ `).
+        if at_line_start {
+            let mut ws = i;
+            while ws < len && bytes[ws] == b' ' && ws - i < 3 {
+                ws += 1;
+            }
+            if ws < len && (bytes[ws] == b'`' || bytes[ws] == b'~') {
+                let ch = bytes[ws];
+                let mut cnt = 0usize;
+                while ws + cnt < len && bytes[ws + cnt] == ch {
+                    cnt += 1;
+                }
+                if cnt >= 3 {
+                    let line_end = input[i..].find('\n').map_or(len, |rel| i + rel + 1);
+                    if let Some((f_ch, f_cnt)) = in_fence {
+                        let rest = input[ws + cnt..line_end].trim();
+                        if f_ch == ch && cnt >= f_cnt && rest.is_empty() {
+                            in_fence = None;
+                        }
+                    } else {
+                        in_fence = Some((ch, cnt));
+                        open_delims.clear();
+                    }
+                    out.push_str(&input[i..line_end]);
+                    i = line_end;
+                    at_line_start = true;
+                    continue;
+                }
+            }
+        }
+        if in_fence.is_some() {
+            let line_end = input[i..].find('\n').map_or(len, |rel| i + rel + 1);
+            out.push_str(&input[i..line_end]);
+            i = line_end;
+            at_line_start = true;
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'\n' {
+            if at_line_start {
+                open_delims.clear();
+            }
+            out.push('\n');
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+        if b == b'\r' {
+            out.push('\r');
+            i += 1;
+            continue;
+        }
+        at_line_start = false;
+
+        // Skip backslash escapes.
+        if b == b'\\' && i + 1 < len {
+            let next_ch = input[i + 1..].chars().next().unwrap();
+            let step = 1 + next_ch.len_utf8();
+            out.push_str(&input[i..i + step]);
+            i += step;
+            continue;
+        }
+
+        // Skip inline code spans (`` `...` ``).
+        if b == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let close_pat = &input[i..i + ticks];
+            if let Some(rel) = input[i + ticks..].find(close_pat) {
+                let end = i + ticks + rel + ticks;
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(close_pat);
+            i += ticks;
+            continue;
+        }
+
+        // Skip math spans (`$$...$$` / `$...$`).
+        if b == b'$' {
+            let dlen = if i + 1 < len && bytes[i + 1] == b'$' {
+                2
+            } else {
+                1
+            };
+            let pat = &input[i..i + dlen];
+            if let Some(rel) = input[i + dlen..].find(pat) {
+                let end = i + dlen + rel + dlen;
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+        }
+
+        // Skip HTML tags (`<...>`).
+        if b == b'<'
+            && i + 1 < len
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/' || bytes[i + 1] == b'!')
+            && let Some(rel) = input[i..].find('>')
+        {
+            let end = i + rel + 1;
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Skip Markdown link destinations (`](...)`).
+        if b == b']' && i + 1 < len && bytes[i + 1] == b'(' {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < len && depth > 0 {
+                match bytes[j] {
+                    b'\\' if j + 1 < len => j += 2,
+                    b'(' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        j += 1;
+                    }
+                    b'\n' => break,
+                    _ => j += 1,
+                }
+            }
+            out.push_str(&input[i..j]);
+            i = j;
+            continue;
+        }
+
+        // Check `*` / `**` / `***` / `~` / `~~` delimiter runs.
+        if b == b'*' || b == b'~' {
+            let mut run = 0usize;
+            while i + run < len && bytes[i + run] == b {
+                run += 1;
+            }
+            let valid_run = (b == b'*' && (run == 1 || run == 2 || run == 3))
+                || (b == b'~' && (run == 1 || run == 2));
+            if valid_run {
+                let prev_ch = input[..i].chars().next_back();
+                let next_ch = input[i + run..].chars().next();
+                let can_close = prev_ch.is_some_and(|c| !c.is_whitespace());
+                let can_open = next_ch.is_some_and(|c| !c.is_whitespace());
+
+                let mut closed = false;
+                if can_close {
+                    if let Some(pos) = open_delims
+                        .iter()
+                        .rposition(|&(ob, orun)| ob == b && orun == run)
+                    {
+                        open_delims.remove(pos);
+                        closed = true;
+                    } else if b == b'*' && run == 3 {
+                        let p2 = open_delims
+                            .iter()
+                            .rposition(|&(ob, orun)| ob == b'*' && orun == 2);
+                        let p1 = open_delims
+                            .iter()
+                            .rposition(|&(ob, orun)| ob == b'*' && orun == 1);
+                        if let (Some(a), Some(b_idx)) = (p2, p1) {
+                            let (hi, lo) = if a > b_idx { (a, b_idx) } else { (b_idx, a) };
+                            open_delims.remove(hi);
+                            open_delims.remove(lo);
+                            closed = true;
+                        }
+                    }
+                }
+
+                if closed {
+                    out.push_str(&input[i..i + run]);
+                    // Closing delimiter: only insert sentinel AFTER when preceded by CJK
+                    // fullwidth punctuation and followed by a CJK character.
+                    if prev_ch.is_some_and(is_cjk_fullwidth_punct)
+                        && next_ch.is_some_and(is_cjk_char)
+                    {
+                        inserted.push(out.len());
+                        out.push(CJK_FLANKING_SENTINEL);
+                    }
+                } else {
+                    if can_open {
+                        // Opening delimiter: only insert sentinel BEFORE when preceded by a CJK
+                        // character and followed by CJK fullwidth punctuation.
+                        if prev_ch.is_some_and(is_cjk_char)
+                            && next_ch.is_some_and(is_cjk_fullwidth_punct)
+                        {
+                            inserted.push(out.len());
+                            out.push(CJK_FLANKING_SENTINEL);
+                        }
+                        open_delims.push((b, run));
+                    }
+                    out.push_str(&input[i..i + run]);
+                }
+                i += run;
+                continue;
+            }
+            out.push_str(&input[i..i + run]);
+            i += run;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if inserted.is_empty() {
+        (std::borrow::Cow::Borrowed(input), inserted)
+    } else {
+        (std::borrow::Cow::Owned(out), inserted)
+    }
+}
+
 /// Reads mdast into the schema's nodes.
 struct Reader<'a> {
     schema: &'a Schema,

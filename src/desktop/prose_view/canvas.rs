@@ -757,7 +757,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             responsive_table_cards: responsive_tables,
             table_container_w: table_container_w.round(),
         };
-        layout.reconcile_measured_heights_for_doc(metrics, &doc);
+        layout.reconcile_measured_heights(metrics, &doc);
         if total_blocks <= VIRTUALIZE_THRESHOLD {
             (0, total_blocks, 0.0_f32, 0.0_f32)
         } else {
@@ -861,8 +861,8 @@ pub(in crate::desktop) fn render_prose_canvas(
         let node_pos = pos;
         let node_size = child.node_size();
         if is_hidden(child_index) || child_index < vis_start || child_index >= vis_end {
-            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             unit_idx += drag_units_for_block(&child);
+            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             pos += node_size;
             continue;
         }
@@ -885,8 +885,8 @@ pub(in crate::desktop) fn render_prose_canvas(
             if child_index == eff_end {
                 column = column.child(render_inline_ai_panel(writer, session, p, cx));
             }
-            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             unit_idx += drag_units_for_block(&child);
+            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             pos += node_size;
             continue;
         }
@@ -1391,7 +1391,10 @@ pub(super) fn advance_skipped_block_indices(
     table_idx: &mut usize,
 ) {
     match node.ty().name() {
-        "codeBlock" => *code_idx += 1,
+        "codeBlock" => {
+            *code_idx += 1;
+            return;
+        }
         "taskItem" => *task_idx += 1,
         "table" => *table_idx += 1,
         _ => {}

@@ -50,6 +50,12 @@ fn prose_layout_table_at_distinguishes_table_interior_from_side_margins() {
 
 #[::core::prelude::v1::test]
 fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() {
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(
+        &(0..20)
+            .map(|i| format!("Paragraph {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    );
     let mut layout = ProseLayout::default();
     let metrics = LayoutMetricsKey {
         prose_size: 16.0,
@@ -58,26 +64,39 @@ fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() 
         responsive_table_cards: true,
         table_container_w: 720.0,
     };
-    layout.reconcile_measured_heights(metrics, 1000, 0);
+    let doc0 = prose.doc().clone();
+    assert_eq!(doc0.child_count(), 20);
+    layout.reconcile_measured_heights(metrics, &doc0);
     for (i, h) in layout.measured_heights.iter_mut().enumerate() {
         *h = 40.0 + (i % 10) as f32 * 8.0;
     }
-    let before_500 = layout.measured_heights[499];
-    let after_500 = layout.measured_heights[500];
+    let before_5 = layout.measured_heights[4];
+    let after_5 = layout.measured_heights[6];
 
-    // Inserting 2 blocks at block 500 preserves all measured heights before and after.
-    layout.reconcile_measured_heights(metrics, 1002, 500);
-    assert_eq!(layout.measured_heights.len(), 1002);
-    assert_eq!(layout.measured_heights[499], before_500);
-    assert_eq!(layout.measured_heights[500], 0.0);
-    assert_eq!(layout.measured_heights[501], 0.0);
-    assert_eq!(layout.measured_heights[502], after_500);
+    // Paste 3 paragraphs at block 5: prefix (0..5) and suffix (6..20) stay aligned via Node::ptr_eq.
+    let mut pos = 0usize;
+    for i in 0..5 {
+        pos += doc0.child(i).node_size();
+    }
+    let end_of_5 = pos + doc0.child(5).node_size() - 1;
+    prose.set_text_selection(end_of_5, end_of_5);
+    assert!(prose.paste_text("Inserted A\n\nInserted B\n\nInserted C"));
 
-    // Deleting those 2 blocks restores exact prior alignment.
-    layout.reconcile_measured_heights(metrics, 1000, 500);
-    assert_eq!(layout.measured_heights.len(), 1000);
-    assert_eq!(layout.measured_heights[499], before_500);
-    assert_eq!(layout.measured_heights[500], after_500);
+    let doc1 = prose.doc().clone();
+    let added = doc1.child_count() - 20;
+    assert!(added >= 2, "expected multi-block paste, added={added}");
+    layout.reconcile_measured_heights(metrics, &doc1);
+    assert_eq!(layout.measured_heights.len(), doc1.child_count());
+    assert_eq!(layout.measured_heights[4], before_5);
+    assert_eq!(layout.measured_heights[6 + added], after_5);
+
+    // Undo restores exact prior alignment.
+    assert!(prose.undo());
+    let doc2 = prose.doc().clone();
+    layout.reconcile_measured_heights(metrics, &doc2);
+    assert_eq!(layout.measured_heights.len(), 20);
+    assert_eq!(layout.measured_heights[4], before_5);
+    assert_eq!(layout.measured_heights[6], after_5);
 
     // Changing font size, line height, or responsive table width triggers a full reset.
     layout.reconcile_measured_heights(
@@ -85,14 +104,13 @@ fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() 
             prose_size: 18.0,
             ..metrics
         },
-        1000,
-        500,
+        &doc2,
     );
     assert!(layout.measured_heights.iter().all(|&h| h == 0.0));
 }
 
 #[::core::prelude::v1::test]
-fn reconcile_measured_heights_for_doc_handles_large_paste_and_same_count_replace() {
+fn reconcile_measured_heights_handles_large_paste_and_same_count_replace() {
     let mut initial = String::new();
     for i in 0..160 {
         initial.push_str(&format!("Paragraph number {i}\n\n"));
@@ -106,7 +124,7 @@ fn reconcile_measured_heights_for_doc_handles_large_paste_and_same_count_replace
         responsive_table_cards: true,
         table_container_w: 720.0,
     };
-    layout.reconcile_measured_heights_for_doc(metrics, engine.doc());
+    layout.reconcile_measured_heights(metrics, engine.doc());
     assert_eq!(layout.measured_heights.len(), 160);
     for (i, h) in layout.measured_heights.iter_mut().enumerate() {
         *h = 40.0 + (i as f32) * 2.0;
@@ -125,7 +143,7 @@ fn reconcile_measured_heights_for_doc_handles_large_paste_and_same_count_replace
     let new_total = engine.doc().child_count();
     assert!(new_total >= 185);
 
-    layout.reconcile_measured_heights_for_doc(metrics, engine.doc());
+    layout.reconcile_measured_heights(metrics, engine.doc());
     assert_eq!(layout.measured_heights.len(), new_total);
     // Untouched prefix and suffix keep exact measured heights!
     assert_eq!(layout.measured_heights[10], h_before_paste);
@@ -144,7 +162,7 @@ fn reconcile_measured_heights_for_doc_handles_large_paste_and_same_count_replace
     let (blk5_start, _) = engine.top_block_bounds(5).unwrap();
     engine.set_text_selection(blk5_start + 1, blk5_start + 1);
     assert!(engine.insert_text("EDITED "));
-    layout.reconcile_measured_heights_for_doc(metrics, engine.doc());
+    layout.reconcile_measured_heights(metrics, engine.doc());
     // Same-count edit must update in place without reallocating the heights buffer.
     assert_eq!(layout.measured_heights.as_ptr(), ptr_before_inplace);
     assert_eq!(layout.measured_heights[4], h_block4);
@@ -277,9 +295,9 @@ console.log(1);
         responsive_table_cards: true,
         table_container_w: 420.0,
     };
-    layout.reconcile_measured_heights_for_doc(m1, doc);
+    layout.reconcile_measured_heights(m1, doc);
     layout.measured_heights.fill(55.0);
-    layout.reconcile_measured_heights_for_doc(
+    layout.reconcile_measured_heights(
         LayoutMetricsKey {
             responsive_table_cards: false,
             ..m1

@@ -115,11 +115,7 @@ fn map_fragment(fragment: &Fragment, rule: &PasteRule, in_code: bool) -> Fragmen
     let mut out = Vec::with_capacity(fragment.child_count());
     for node in fragment.iter() {
         if node.is_text() {
-            let has_code_mark = node
-                .marks()
-                .iter()
-                .any(|m| super::input_rules::is_code_mark(&m.ty));
-            if in_code || has_code_mark {
+            if in_code || node.marks().iter().any(|m| m.ty().spec().code) {
                 out.push(node.clone());
             } else {
                 out.extend(apply_to_text(node, rule));
@@ -214,14 +210,16 @@ impl PluginSpec for PasteRules {
     }
 
     fn transform_pasted(&self, state: &EditorState, slice: Slice) -> Slice {
-        // Text pasted into code blocks or inline code spans stays literal.
+        // Text pasted into a code block or inline code mark stays literal.
         let rfrom = state.selection().resolved_from();
-        if rfrom.parent().ty().spec().code
-            || rfrom
-                .marks()
-                .iter()
-                .any(|m| super::input_rules::is_code_mark(&m.ty))
-        {
+        if rfrom.parent().ty().spec().code {
+            return slice;
+        }
+        let in_code_mark = state
+            .stored_marks()
+            .map(|ms| ms.iter().any(|m| m.ty().spec().code))
+            .unwrap_or_else(|| rfrom.marks().iter().any(|m| m.ty().spec().code));
+        if in_code_mark {
             return slice;
         }
         apply_paste_rules(&self.rules, slice)

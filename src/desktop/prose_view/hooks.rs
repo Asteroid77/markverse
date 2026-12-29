@@ -476,6 +476,17 @@ impl Element for ProseTailHook {
                     writer.reveal = false;
                 }
             }
+            // Clamp scroll offset after collapsing trailing sections or deleting tail content
+            // so the viewport never stays stranded in blank space past the new max scroll.
+            let max_y = f32::from(writer.scroll.max_offset().y).abs();
+            let cur_scroll_now = f32::from(-writer.scroll.offset().y).max(0.0);
+            if cur_scroll_now > max_y + 1.0 {
+                writer.scroll.set_offset(point(px(0.), px(-max_y)));
+                scrolled_for_reveal = true;
+                if is_virtualized {
+                    need_virtual_refresh = true;
+                }
+            }
             if is_virtualized {
                 let cur_scroll = f32::from(-writer.scroll.offset().y).max(0.0);
                 if (cur_scroll - last_virtual_scroll_y).abs() >= 120.0

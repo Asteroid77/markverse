@@ -303,7 +303,86 @@ impl<'a> DocxBuilder<'a> {
             self.image_alt.push_str(text);
             return;
         }
-        // Parse `==highlight==` inline syntax inside ordinary text runs
+        // 1. Handle `<kbd>...</kbd>` that arrived inside `Event::Text` (e.g. escaped from visual mode).
+        if !self.style.code && text.contains('<') {
+            let lower = text.to_ascii_lowercase();
+            if let Some(open) = lower.find("<kbd>") {
+                let body_start = open + 5;
+                if let Some(rel_close) = lower[body_start..].find("</kbd>") {
+                    let close = body_start + rel_close;
+                    let inner = &text[body_start..close];
+                    if !inner.trim().is_empty()
+                        && !inner.contains('\n')
+                        && !lower[body_start..close].contains("<kbd>")
+                    {
+                        if open > 0 {
+                            self.push_text_with_highlights(&text[..open]);
+                        }
+                        let prev = self.style.code;
+                        self.style.code = true;
+                        self.push_plain_run(inner);
+                        self.style.code = prev;
+                        let after = &text[close + 6..];
+                        if !after.is_empty() {
+                            self.push_text_with_highlights(after);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        // 2. Handle `$$...$$` / `$...$` that arrived inside `Event::Text` (e.g. escaped from visual mode).
+        if !self.style.code && text.contains('$') {
+            let bytes = text.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+                    let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'$';
+                    let delim = if is_double { "$$" } else { "$" };
+                    let dlen = delim.len();
+                    let search_from = i + dlen;
+                    if let Some(rel_end) = text[search_from..].find(delim) {
+                        let inner = &text[search_from..search_from + rel_end];
+                        let end_idx = search_from + rel_end + dlen;
+                        let next_digit = text
+                            .get(end_idx..)
+                            .and_then(|r| r.chars().next())
+                            .is_some_and(|c| c.is_ascii_digit());
+                        let has_tex =
+                            inner.contains('\\') || inner.contains('^') || inner.contains('_');
+                        let valid = !inner.trim().is_empty()
+                            && (is_double
+                                || (!next_digit
+                                    && ((!inner.starts_with(char::is_whitespace)
+                                        && !inner.ends_with(char::is_whitespace))
+                                        || has_tex)));
+                        if valid {
+                            let before = &text[..i];
+                            let after = &text[end_idx..];
+                            if !before.is_empty() {
+                                self.push_text_with_highlights(before);
+                            }
+                            if is_double && before.trim().is_empty() && after.trim().is_empty() {
+                                if self.in_paragraph && !self.para_runs.is_empty() {
+                                    self.flush_paragraph();
+                                }
+                                let xml = omml::latex_to_omml_display_paragraph(inner);
+                                self.emit_block_xml(&xml);
+                            } else {
+                                let xml = omml::latex_to_omml_inline(inner);
+                                self.push_run_xml(&xml);
+                            }
+                            if !after.is_empty() {
+                                self.push_text_with_highlights(after);
+                            }
+                            return;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        // 3. Parse `==highlight==` inline syntax inside ordinary text runs
         if !self.style.code && text.contains("==") {
             let mut rest = text;
             while let Some(open) = rest.find("==") {
@@ -881,21 +960,39 @@ impl<'a> DocxBuilder<'a> {
 
         let cjk_prep = crate::rich_editor::formats::preprocess_cjk_emphasis(clean);
         let parse_src = cjk_prep.as_ref().map_or(clean, |p| p.text.as_str());
-        let parser = Parser::new_ext(parse_src, opts);
-        for ev in parser {
+        let mut coalesced: Vec<Event<'_>> = Vec::new();
+        for ev in Parser::new_ext(parse_src, opts) {
+            if let Event::Text(next) = ev {
+                let next_clean = match cjk_prep.as_ref() {
+                    Some(prep) => match prep.strip(&next) {
+                        std::borrow::Cow::Owned(cleaned) => {
+                            pulldown_cmark::CowStr::Boxed(cleaned.into_boxed_str())
+                        }
+                        std::borrow::Cow::Borrowed(_) => next,
+                    },
+                    None => next,
+                };
+                if let Some(Event::Text(prev)) = coalesced.last_mut() {
+                    let mut combined = String::with_capacity(prev.len() + next_clean.len());
+                    combined.push_str(prev);
+                    combined.push_str(&next_clean);
+                    *prev = pulldown_cmark::CowStr::Boxed(combined.into_boxed_str());
+                    continue;
+                }
+                coalesced.push(Event::Text(next_clean));
+            } else {
+                coalesced.push(ev);
+            }
+        }
+        for ev in coalesced {
             match ev {
                 Event::Start(tag) => self.start_tag(tag),
                 Event::End(tag) => self.end_tag(tag),
                 Event::Text(text) => {
-                    let text_clean = cjk_prep
-                        .as_ref()
-                        .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
-                            p.strip(&text)
-                        });
                     if self.in_code_block {
-                        self.code_buf.push_str(&text_clean);
+                        self.code_buf.push_str(&text);
                     } else {
-                        self.push_text_with_highlights(&text_clean);
+                        self.push_text_with_highlights(&text);
                     }
                 }
                 Event::Code(code) => {

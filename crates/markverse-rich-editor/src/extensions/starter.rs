@@ -596,11 +596,8 @@ pub mod marks {
         )
     }
 
-    /// Inline code: keeps `code: true` (so input/paste rules and autolink leave
-    /// literal code untouched) and allows coexisting with enclosing inline marks
-    /// (`bold`, `italic`, `strike`, `underline`, `highlight`, `link`) so CommonMark
-    /// spans like ``**text `code` tail**`` or ``[see `fn`](url)`` stay unbroken.
-    /// Its spec's `extra` has `code: true` too, for readers of the earlier form.
+    /// Inline code: allows outer marks like `bold`/`italic`/`strike`/`link` (matching
+    /// CommonMark/GFM), excludes only itself, and the caret can leave it at its end.
     pub fn code() -> (String, MarkSpec) {
         let mut extra = Attrs::new();
         extra.insert("code".into(), Value::Bool(true));

@@ -166,48 +166,12 @@ impl ProseLayout {
         self.total_blocks > VIRTUALIZE_THRESHOLD
     }
 
-    /// Incrementally reconcile `measured_heights` when top-level blocks are
-    /// inserted or removed around `pivot_block`, preserving measured heights of
-    /// all untouched blocks so pressing Enter/Backspace in large documents does
-    /// not wipe the height cache and cause scroll jumps.
-    #[cfg(test)]
-    pub fn reconcile_measured_heights(
-        &mut self,
-        metrics: LayoutMetricsKey,
-        total_blocks: usize,
-        pivot_block: usize,
-    ) {
-        if self.cached_metrics != metrics || self.measured_heights.is_empty() {
-            self.cached_metrics = metrics;
-            self.measured_heights.clear();
-            self.measured_heights.resize(total_blocks, 0.0);
-            self.measured_nodes.clear();
-            return;
-        }
-        self.measured_nodes.clear();
-        let old_len = self.measured_heights.len();
-        if old_len < total_blocks {
-            let added = total_blocks - old_len;
-            let insert_at = pivot_block.min(old_len);
-            self.measured_heights
-                .splice(insert_at..insert_at, std::iter::repeat_n(0.0_f32, added));
-        } else if old_len > total_blocks {
-            let removed = old_len - total_blocks;
-            let remove_at = pivot_block.min(total_blocks);
-            let remove_end = (remove_at + removed).min(old_len);
-            self.measured_heights.drain(remove_at..remove_end);
-            if self.measured_heights.len() != total_blocks {
-                self.measured_heights.resize(total_blocks, 0.0);
-            }
-        }
-    }
-
     /// Reconcile `measured_heights` directly against the current ProseMirror document's
     /// top-level block nodes using common-prefix / common-suffix `Arc::ptr_eq` identity.
     /// Preserves measured heights of every untouched block across arbitrary single-block
     /// edits, multi-block pastes, replacements, and undo/redo without ever deep-comparing
     /// large edited tables, while invalidating only the blocks that actually changed.
-    pub fn reconcile_measured_heights_for_doc(
+    pub fn reconcile_measured_heights(
         &mut self,
         metrics: LayoutMetricsKey,
         doc: &crate::rich_editor::model::Node,

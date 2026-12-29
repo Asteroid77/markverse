@@ -433,14 +433,23 @@ pub fn to_html_with_options(
     let mut coalesced: Vec<Event<'_>> = Vec::new();
     for ev in Parser::new_ext(parse_src, parser_opts) {
         if let Event::Text(next) = ev {
+            let next_clean = match cjk_prep.as_ref() {
+                Some(prep) => match prep.strip(&next) {
+                    std::borrow::Cow::Owned(cleaned) => {
+                        pulldown_cmark::CowStr::Boxed(cleaned.into_boxed_str())
+                    }
+                    std::borrow::Cow::Borrowed(_) => next,
+                },
+                None => next,
+            };
             if let Some(Event::Text(prev)) = coalesced.last_mut() {
-                let mut combined = String::with_capacity(prev.len() + next.len());
+                let mut combined = String::with_capacity(prev.len() + next_clean.len());
                 combined.push_str(prev);
-                combined.push_str(&next);
+                combined.push_str(&next_clean);
                 *prev = pulldown_cmark::CowStr::Boxed(combined.into_boxed_str());
                 continue;
             }
-            coalesced.push(Event::Text(next));
+            coalesced.push(Event::Text(next_clean));
         } else {
             coalesced.push(ev);
         }
@@ -454,14 +463,7 @@ pub fn to_html_with_options(
         }
         if let Some(lang) = &in_code_block {
             match event {
-                Event::Text(text) => {
-                    let clean = cjk_prep
-                        .as_ref()
-                        .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
-                            p.strip(&text)
-                        });
-                    code_buf.push_str(&clean);
-                }
+                Event::Text(text) => code_buf.push_str(&text),
                 Event::End(TagEnd::CodeBlock) => {
                     let lang_token = lang.split_whitespace().next().unwrap_or("");
                     if lang_token.eq_ignore_ascii_case("mermaid")
@@ -519,14 +521,7 @@ pub fn to_html_with_options(
         }
         if let Some((ref src, ref title_attr, ref mut alt_buf)) = in_image {
             match event {
-                Event::Text(text) | Event::Code(text) => {
-                    let clean = cjk_prep
-                        .as_ref()
-                        .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
-                            p.strip(&text)
-                        });
-                    alt_buf.push_str(&clean);
-                }
+                Event::Text(text) | Event::Code(text) => alt_buf.push_str(&text),
                 Event::End(TagEnd::Image) => {
                     let alt = if alt_buf.is_empty() {
                         title_attr.as_str()
@@ -717,18 +712,13 @@ pub fn to_html_with_options(
                 _ => {}
             },
             Event::Text(text) => {
-                let clean = cjk_prep
-                    .as_ref()
-                    .map_or(std::borrow::Cow::Borrowed(text.as_ref()), |p| {
-                        p.strip(&text)
-                    });
                 let heading_acc = if heading_open.is_some() {
                     flush_heading_break(&mut heading_text, &mut heading_break_pending, &text);
                     Some(&mut heading_text)
                 } else {
                     None
                 };
-                push_text_with_highlights(&mut body, heading_acc, &clean);
+                push_text_with_highlights(&mut body, heading_acc, &text);
             }
             Event::Code(code) => {
                 if heading_open.is_some() {
