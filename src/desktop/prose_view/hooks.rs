@@ -392,9 +392,12 @@ impl Element for ProseTailHook {
         cx: &mut App,
     ) {
         let layout_count = self.layout.borrow().blocks.len();
+        let is_virtualized = self.layout.borrow().is_virtualized();
+        let last_virtual_scroll_y = self.layout.borrow().last_virtual_scroll_y;
         self.writer.update(cx, |writer, cx| {
             let need_overlay_refresh = writer.prose_overlay_dirty;
             writer.prose_overlay_dirty = false;
+            let mut scroll_adjusted = false;
             if writer.reveal {
                 let head = writer.prose.selection().head();
                 if let Some(caret) = self.layout.borrow().caret_bounds(head) {
@@ -418,17 +421,39 @@ impl Element for ProseTailHook {
                         if caret_content_y < cur_scroll + margin_top {
                             let target_y = (caret_content_y - margin_top).clamp(0.0, max_y);
                             writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                            scroll_adjusted = true;
                         } else if caret_content_y + caret_h > cur_scroll + view_h - margin_bottom {
                             let target_y = (caret_content_y + caret_h - view_h + margin_bottom)
                                 .clamp(0.0, max_y);
                             writer.scroll.set_offset(point(px(0.), px(-target_y)));
+                            scroll_adjusted = true;
                         }
                     }
                 }
                 writer.jump_to_top = false;
                 writer.reveal = false;
             }
-            if need_overlay_refresh && layout_count > 0 {
+
+            // Clamp scroll offset after collapsing trailing sections or deleting tail content
+            // so the viewport never stays stranded in blank space past the new max scroll.
+            let max_y = f32::from(writer.scroll.max_offset().y).abs();
+            let cur_scroll = f32::from(-writer.scroll.offset().y).max(0.0);
+            if cur_scroll > max_y + 1.0 {
+                writer.scroll.set_offset(point(px(0.), px(-max_y)));
+                scroll_adjusted = true;
+            }
+
+            // When virtualized, ensure programmatic/scrollbar offset changes trigger a window
+            // recompute so newly revealed blocks never stay missing until the next user event.
+            let needs_virtual_recompute = if is_virtualized {
+                let final_scroll = f32::from(-writer.scroll.offset().y).max(0.0);
+                let view_h = f32::from(writer.scroll.bounds().size.height).max(400.0);
+                scroll_adjusted || (final_scroll - last_virtual_scroll_y).abs() > view_h * 0.45
+            } else {
+                false
+            };
+
+            if (need_overlay_refresh && layout_count > 0) || needs_virtual_recompute {
                 cx.notify();
             }
         });

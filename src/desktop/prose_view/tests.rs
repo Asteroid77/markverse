@@ -49,30 +49,49 @@ fn prose_layout_table_at_distinguishes_table_interior_from_side_margins() {
 
 #[::core::prelude::v1::test]
 fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() {
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(
+        &(0..20)
+            .map(|i| format!("Paragraph {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    );
     let mut layout = ProseLayout::default();
     let metrics = (16.0_f32, 720.0_f32);
-    layout.reconcile_measured_heights(metrics, 1000, 0);
+    let doc0 = prose.doc().clone();
+    assert_eq!(doc0.child_count(), 20);
+    layout.reconcile_measured_heights(metrics, &doc0);
     for (i, h) in layout.measured_heights.iter_mut().enumerate() {
         *h = 40.0 + (i % 10) as f32 * 8.0;
     }
-    let before_500 = layout.measured_heights[499];
-    let after_500 = layout.measured_heights[500];
+    let before_5 = layout.measured_heights[4];
+    let after_5 = layout.measured_heights[6];
 
-    // Inserting 2 blocks at block 500 preserves all measured heights before and after.
-    layout.reconcile_measured_heights(metrics, 1002, 500);
-    assert_eq!(layout.measured_heights.len(), 1002);
-    assert_eq!(layout.measured_heights[499], before_500);
-    assert_eq!(layout.measured_heights[500], 0.0);
-    assert_eq!(layout.measured_heights[501], 0.0);
-    assert_eq!(layout.measured_heights[502], after_500);
+    // Paste 3 paragraphs at block 5: prefix (0..5) and suffix (6..20) stay aligned via Node::ptr_eq.
+    let mut pos = 0usize;
+    for i in 0..5 {
+        pos += doc0.child(i).node_size();
+    }
+    let end_of_5 = pos + doc0.child(5).node_size() - 1;
+    prose.set_text_selection(end_of_5, end_of_5);
+    assert!(prose.paste_text("Inserted A\n\nInserted B\n\nInserted C"));
 
-    // Deleting those 2 blocks restores exact prior alignment.
-    layout.reconcile_measured_heights(metrics, 1000, 500);
-    assert_eq!(layout.measured_heights.len(), 1000);
-    assert_eq!(layout.measured_heights[499], before_500);
-    assert_eq!(layout.measured_heights[500], after_500);
+    let doc1 = prose.doc().clone();
+    let added = doc1.child_count() - 20;
+    assert!(added >= 2, "expected multi-block paste, added={added}");
+    layout.reconcile_measured_heights(metrics, &doc1);
+    assert_eq!(layout.measured_heights.len(), doc1.child_count());
+    assert_eq!(layout.measured_heights[4], before_5);
+    assert_eq!(layout.measured_heights[6 + added], after_5);
+
+    // Undo restores exact prior alignment.
+    assert!(prose.undo());
+    let doc2 = prose.doc().clone();
+    layout.reconcile_measured_heights(metrics, &doc2);
+    assert_eq!(layout.measured_heights.len(), 20);
+    assert_eq!(layout.measured_heights[4], before_5);
+    assert_eq!(layout.measured_heights[6], after_5);
 
     // Changing font size or column width triggers a full reset.
-    layout.reconcile_measured_heights((18.0, 720.0), 1000, 500);
+    layout.reconcile_measured_heights((18.0, 720.0), &doc2);
     assert!(layout.measured_heights.iter().all(|&h| h == 0.0));
 }

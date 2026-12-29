@@ -123,6 +123,9 @@ pub(in crate::desktop) struct ProseLayout {
     pub table_cols: Vec<(usize, usize, Bounds<Pixels>)>,
     /// Persistent per-top-level-block height cache (in px) for large-document virtualization.
     pub measured_heights: Vec<f32>,
+    /// Snapshot of top-level `Node` handles from the previous frame for O(N) `Node::ptr_eq`
+    /// prefix/suffix alignment of `measured_heights` across edits, pastes, and undo/redo.
+    cached_top_nodes: Vec<crate::rich_editor::model::Node>,
     /// Frame-local `(block_index, min_top, max_bottom)` spans so multi-unit lists accumulate cleanly.
     frame_block_spans: Vec<(usize, f32, f32)>,
     pub cached_metrics: (f32, f32),
@@ -144,37 +147,55 @@ impl ProseLayout {
         self.total_blocks > VIRTUALIZE_THRESHOLD
     }
 
-    /// Incrementally reconcile `measured_heights` when top-level blocks are
-    /// inserted or removed around `pivot_block`, preserving measured heights of
-    /// all untouched blocks so pressing Enter/Backspace in large documents does
-    /// not wipe the height cache and cause scroll jumps.
+    /// Incrementally reconcile `measured_heights` against `doc` using O(N) `Node::ptr_eq`
+    /// prefix/suffix matching so multi-block pastes, find-and-replace, and undo/redo keep
+    /// every untouched block's exact measured height aligned without shifting.
     pub fn reconcile_measured_heights(
         &mut self,
         metrics: (f32, f32),
-        total_blocks: usize,
-        pivot_block: usize,
+        doc: &crate::rich_editor::model::Node,
     ) {
-        if self.cached_metrics != metrics || self.measured_heights.is_empty() {
+        let total_blocks = doc.child_count();
+        if self.cached_metrics != metrics
+            || self.measured_heights.is_empty()
+            || self.measured_heights.len() != self.cached_top_nodes.len()
+        {
             self.cached_metrics = metrics;
             self.measured_heights.clear();
             self.measured_heights.resize(total_blocks, 0.0);
+            self.cached_top_nodes = (0..total_blocks).map(|i| doc.child(i).clone()).collect();
             return;
         }
-        let old_len = self.measured_heights.len();
-        if old_len < total_blocks {
-            let added = total_blocks - old_len;
-            let insert_at = pivot_block.min(old_len);
-            self.measured_heights
-                .splice(insert_at..insert_at, std::iter::repeat_n(0.0_f32, added));
-        } else if old_len > total_blocks {
-            let removed = old_len - total_blocks;
-            let remove_at = pivot_block.min(total_blocks);
-            let remove_end = (remove_at + removed).min(old_len);
-            self.measured_heights.drain(remove_at..remove_end);
-            if self.measured_heights.len() != total_blocks {
-                self.measured_heights.resize(total_blocks, 0.0);
-            }
+        let old_len = self.cached_top_nodes.len();
+        let mut prefix = 0usize;
+        while prefix < old_len
+            && prefix < total_blocks
+            && self.cached_top_nodes[prefix].ptr_eq(doc.child(prefix))
+        {
+            prefix += 1;
         }
+        if prefix == old_len && prefix == total_blocks {
+            return;
+        }
+        let mut suffix = 0usize;
+        while suffix < (old_len - prefix)
+            && suffix < (total_blocks - prefix)
+            && self.cached_top_nodes[old_len - 1 - suffix]
+                .ptr_eq(doc.child(total_blocks - 1 - suffix))
+        {
+            suffix += 1;
+        }
+
+        let mut next_heights = vec![0.0_f32; total_blocks];
+        if prefix > 0 {
+            next_heights[..prefix].copy_from_slice(&self.measured_heights[..prefix]);
+        }
+        if suffix > 0 {
+            next_heights[total_blocks - suffix..]
+                .copy_from_slice(&self.measured_heights[old_len - suffix..]);
+        }
+        self.measured_heights = next_heights;
+        self.cached_top_nodes = (0..total_blocks).map(|i| doc.child(i).clone()).collect();
     }
 
     pub fn estimated_y_for_block(&self, block_index: usize) -> Option<f32> {

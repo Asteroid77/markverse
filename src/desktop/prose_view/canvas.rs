@@ -619,6 +619,25 @@ pub(in crate::desktop) fn render_prose_canvas(
             _ => 1,
         }
     };
+    fn advance_skipped_block_indices(
+        node: &Node,
+        code_idx: &mut usize,
+        task_idx: &mut usize,
+        table_idx: &mut usize,
+    ) {
+        match node.ty().name() {
+            "codeBlock" => {
+                *code_idx += 1;
+                return;
+            }
+            "taskItem" => *task_idx += 1,
+            "table" => *table_idx += 1,
+            _ => {}
+        }
+        for i in 0..node.child_count() {
+            advance_skipped_block_indices(node.child(i), code_idx, task_idx, table_idx);
+        }
+    }
 
     // Viewport virtualization for large documents (> VIRTUALIZE_THRESHOLD top-level blocks).
     let (vis_start, vis_end, top_spacer_h, bottom_spacer_h) = {
@@ -631,7 +650,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             (0, total_blocks, 0.0_f32, 0.0_f32)
         } else {
             let metrics = (prose_size, effective_col.round());
-            layout.reconcile_measured_heights(metrics, total_blocks, active_top);
+            layout.reconcile_measured_heights(metrics, &doc);
             for (i, h) in layout
                 .measured_heights
                 .iter_mut()
@@ -645,7 +664,13 @@ pub(in crate::desktop) fn render_prose_canvas(
                 }
             }
             let view_h = f32::from(writer.scroll.bounds().size.height).max(900.0);
+            let total_est_h: f32 = layout.measured_heights.iter().sum();
+            let max_est_scroll = (total_est_h - view_h).max(0.0);
             let mut scroll_y = f32::from(-writer.scroll.offset().y).max(0.0);
+            if scroll_y > max_est_scroll + view_h * 0.25 {
+                scroll_y = max_est_scroll;
+                writer.scroll.set_offset(point(px(0.), px(-scroll_y)));
+            }
             let overscan = (view_h * 1.25).max(1200.0);
             // If caret/search reveal targets a block outside the current virtualized window,
             // shift the scroll offset immediately on this frame so it renders with zero lag.
@@ -704,6 +729,7 @@ pub(in crate::desktop) fn render_prose_canvas(
         let node_size = child.node_size();
         if is_hidden(child_index) || child_index < vis_start || child_index >= vis_end {
             unit_idx += drag_units_for_block(&child);
+            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             pos += node_size;
             continue;
         }
@@ -727,6 +753,7 @@ pub(in crate::desktop) fn render_prose_canvas(
                 column = column.child(render_inline_ai_panel(writer, session, p, cx));
             }
             unit_idx += drag_units_for_block(&child);
+            advance_skipped_block_indices(&child, &mut code_idx, &mut task_idx, &mut table_idx);
             pos += node_size;
             continue;
         }
