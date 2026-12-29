@@ -822,6 +822,34 @@ impl Render for MarkmapView {
             .iter()
             .map(|n| (n.id, mp.underline_color(n.id, n.branch_idx, n.depth)))
             .collect();
+        let node_boxes: HashMap<u64, (f32, f32, f32, f32)> = effective_layout
+            .nodes
+            .iter()
+            .map(|n| (n.id, (n.x, n.y, n.w, n.h)))
+            .collect();
+        // For `Underline` style, paint each node's horizontal underline on the exact same GPU
+        // path canvas as the Bézier connectors so lines meet with zero pixel step at any zoom.
+        let underline_segments: Vec<(u64, f32, f32, f32, f32, u32)> =
+            if style == MarkmapStyle::Underline {
+                effective_layout
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let uy = n.y + n.h - 1.0;
+                        let sw = if n.depth == 0 {
+                            2.1
+                        } else if n.depth == 1 {
+                            1.7
+                        } else {
+                            1.45
+                        };
+                        let col = mp.underline_color(n.id, n.branch_idx, n.depth);
+                        (n.id, n.x, n.x + n.w, uy, sw, col)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         // Layer 1: Smooth cubic Bézier (or orthogonal elbow) connectors painted natively on GPU.
         let edge_canvas = canvas(
@@ -832,22 +860,66 @@ impl Render for MarkmapView {
             move |bounds, _, window, _| {
                 let ox = f32::from(bounds.origin.x + pan.x);
                 let oy = f32::from(bounds.origin.y + pan.y);
+                for &(nid, x0, x1, uy, sw, raw_rgb) in &underline_segments {
+                    let mut builder = PathBuilder::stroke(px((sw * zoom).max(1.2)));
+                    builder.move_to(point(px(ox + x0 * zoom), px(oy + uy * zoom)));
+                    builder.line_to(point(px(ox + x1 * zoom), px(oy + uy * zoom)));
+                    if let Ok(path) = builder.build() {
+                        let fade = edge_opacities.get(&nid).copied().unwrap_or(1.0);
+                        let col = Hsla {
+                            a: 0.90 * fade,
+                            ..rgb(raw_rgb).into()
+                        };
+                        window.paint_path(path, col);
+                    }
+                }
                 for e in &edges {
                     let sw = match style {
-                        MarkmapStyle::Underline => (e.stroke_width * 0.95).clamp(1.4, 2.2),
+                        MarkmapStyle::Underline => (e.stroke_width * 0.90).clamp(1.45, 2.0),
                         MarkmapStyle::Elbow => 1.5,
                         _ => e.stroke_width,
                     };
-                    let mut builder = PathBuilder::stroke(px((sw * zoom).max(1.0)));
+                    let mut builder = PathBuilder::stroke(px((sw * zoom).max(1.2)));
                     let p0 = point(px(ox + e.x0 * zoom), px(oy + e.y0 * zoom));
                     let p1 = point(px(ox + e.x1 * zoom), px(oy + e.y1 * zoom));
-                    builder.move_to(p0);
                     if style == MarkmapStyle::Elbow {
-                        let mx = ox + (e.x0 + e.x1) * 0.5 * zoom;
-                        builder.line_to(point(px(mx), p0.y));
-                        builder.line_to(point(px(mx), p1.y));
-                        builder.line_to(p1);
+                        if let (Some(&(px0, py0, pw, ph)), Some(&(cx0, cy0, cw, ch))) =
+                            (node_boxes.get(&e.parent_id), node_boxes.get(&e.child_id))
+                        {
+                            let h_overlap = px0 < cx0 + cw + 10.0 && cx0 < px0 + pw + 10.0;
+                            if h_overlap {
+                                // Child was dragged above/below parent: route cleanly top/bottom.
+                                let pmx = ox + (px0 + pw * 0.5) * zoom;
+                                let cmx = ox + (cx0 + cw * 0.5) * zoom;
+                                let (sy, ey) = if cy0 + ch * 0.5 < py0 + ph * 0.5 {
+                                    (oy + py0 * zoom, oy + (cy0 + ch) * zoom)
+                                } else {
+                                    (oy + (py0 + ph) * zoom, oy + cy0 * zoom)
+                                };
+                                let my = (sy + ey) * 0.5;
+                                builder.move_to(point(px(pmx), px(sy)));
+                                builder.line_to(point(px(pmx), px(my)));
+                                builder.line_to(point(px(cmx), px(my)));
+                                builder.line_to(point(px(cmx), px(ey)));
+                            } else {
+                                // Shared crisp vertical trunk 22px outside parent edge.
+                                let dir = if e.x1 >= e.x0 { 1.0 } else { -1.0 };
+                                let trunk_offset = 22.0_f32.min((e.x1 - e.x0).abs() * 0.5);
+                                let mx = ox + (e.x0 + trunk_offset * dir) * zoom;
+                                builder.move_to(p0);
+                                builder.line_to(point(px(mx), p0.y));
+                                builder.line_to(point(px(mx), p1.y));
+                                builder.line_to(p1);
+                            }
+                        } else {
+                            let mx = ox + (e.x0 + e.x1) * 0.5 * zoom;
+                            builder.move_to(p0);
+                            builder.line_to(point(px(mx), p0.y));
+                            builder.line_to(point(px(mx), p1.y));
+                            builder.line_to(p1);
+                        }
                     } else {
+                        builder.move_to(p0);
                         builder.cubic_bezier_to(
                             p1,
                             point(px(ox + e.cx0 * zoom), px(oy + e.cy0 * zoom)),
@@ -1505,15 +1577,13 @@ fn render_node_element(
         .rounded(radius)
         .bg(bg_col)
         .when(is_underline, |d| {
-            d.border_b_2()
-                .border_color(rgb(branch_col))
-                .when(selected || is_dragging, |s| {
-                    s.bg(Hsla {
-                        a: if p.dark { 0.18 } else { 0.10 },
-                        ..rgb(branch_col).into()
-                    })
-                    .rounded_t(px(4.))
+            d.when(selected || is_dragging, |s| {
+                s.bg(Hsla {
+                    a: if p.dark { 0.18 } else { 0.10 },
+                    ..rgb(branch_col).into()
                 })
+                .rounded_t(px(4.))
+            })
         })
         .when(!is_underline, |d| {
             d.border_1().border_color(if selected || is_dragging {

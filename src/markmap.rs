@@ -279,15 +279,15 @@ impl MarkmapLayout {
     pub fn recompute_edges_for_style(&mut self, style: MarkmapStyle) {
         let anchor_y = |n: &LayoutNode| -> f32 {
             match style {
-                MarkmapStyle::Underline => n.y + n.h - 2.0,
+                MarkmapStyle::Underline => n.y + n.h - 1.0,
                 MarkmapStyle::Cards | MarkmapStyle::Pills | MarkmapStyle::Elbow => n.y + n.h * 0.5,
             }
         };
         for n in &mut self.nodes {
             let ay = anchor_y(n);
             let ux = match n.side {
-                NodeSide::Left => n.x - 5.0,
-                NodeSide::Right | NodeSide::Center => n.x + n.w + 5.0,
+                NodeSide::Left => n.x,
+                NodeSide::Right | NodeSide::Center => n.x + n.w,
             };
             if let Some((ref mut fx, ref mut fy)) = n.fold_dot {
                 *fy = ay;
@@ -1285,12 +1285,40 @@ pub fn render_markmap_svg_with_style(
             _ => e.stroke_width,
         };
         if style == MarkmapStyle::Elbow {
-            let mid_x = (e.x0 + e.x1) * 0.5;
-            let _ = writeln!(
-                svg,
-                "<path d=\"M {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
-                e.x0, e.y0, mid_x, e.y0, mid_x, e.y1, e.x1, e.y1
-            );
+            if let (Some(p), Some(c)) = (id_to_node.get(&e.parent_id), id_to_node.get(&e.child_id))
+            {
+                let h_overlap = p.x < c.x + c.w + 10.0 && c.x < p.x + p.w + 10.0;
+                if h_overlap {
+                    let pmx = p.x + p.w * 0.5;
+                    let cmx = c.x + c.w * 0.5;
+                    let (sy, ey) = if c.y + c.h * 0.5 < p.y + p.h * 0.5 {
+                        (p.y, c.y + c.h)
+                    } else {
+                        (p.y + p.h, c.y)
+                    };
+                    let my = (sy + ey) * 0.5;
+                    let _ = writeln!(
+                        svg,
+                        "<path d=\"M {pmx:.1} {sy:.1} L {pmx:.1} {my:.1} L {cmx:.1} {my:.1} L {cmx:.1} {ey:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />"
+                    );
+                } else {
+                    let dir = if e.x1 >= e.x0 { 1.0 } else { -1.0 };
+                    let trunk = 22.0_f32.min((e.x1 - e.x0).abs() * 0.5);
+                    let mid_x = e.x0 + trunk * dir;
+                    let _ = writeln!(
+                        svg,
+                        "<path d=\"M {:.1} {:.1} L {mid_x:.1} {:.1} L {mid_x:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
+                        e.x0, e.y0, e.y0, e.y1, e.x1, e.y1
+                    );
+                }
+            } else {
+                let mid_x = (e.x0 + e.x1) * 0.5;
+                let _ = writeln!(
+                    svg,
+                    "<path d=\"M {:.1} {:.1} L {mid_x:.1} {:.1} L {mid_x:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
+                    e.x0, e.y0, e.y0, e.y1, e.x1, e.y1
+                );
+            }
         } else {
             let _ = writeln!(
                 svg,
@@ -1309,11 +1337,17 @@ pub fn render_markmap_svg_with_style(
         let branch_col = hex_color(branch_rgb);
         match style {
             MarkmapStyle::Underline => {
-                let uy = n.y + n.h - 2.0;
-                let sw = if n.depth == 0 { 2.4 } else { 1.8 };
+                let uy = n.y + n.h - 1.0;
+                let sw = if n.depth == 0 {
+                    2.1
+                } else if n.depth == 1 {
+                    1.7
+                } else {
+                    1.45
+                };
                 let _ = writeln!(
                     svg,
-                    "<line x1=\"{:.1}\" y1=\"{uy:.1}\" x2=\"{:.1}\" y2=\"{uy:.1}\" stroke=\"{branch_col}\" stroke-width=\"{sw:.1}\" stroke-linecap=\"round\" />",
+                    "<line x1=\"{:.1}\" y1=\"{uy:.1}\" x2=\"{:.1}\" y2=\"{uy:.1}\" stroke=\"{branch_col}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\" />",
                     n.x,
                     n.x + n.w
                 );
