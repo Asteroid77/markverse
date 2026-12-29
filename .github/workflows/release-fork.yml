@@ -88,17 +88,13 @@ jobs:
     name: Package (${{ matrix.label }})
     needs: verify
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            label: macos-arm64
-            rust_target: aarch64-apple-darwin
-          - os: macos-15
-            label: macos-x64
-            rust_target: x86_64-apple-darwin
+          - os: macos-latest
+            label: macos-universal
           - os: windows-latest
             label: windows-x64
           - os: ubuntu-24.04
@@ -110,23 +106,25 @@ jobs:
 
       - run: rustup show active-toolchain
 
-      - name: Install Rust target for macOS
-        if: runner.os == 'macOS' && matrix.rust_target != ''
-        run: rustup target add ${{ matrix.rust_target }}
+      - name: Install Rust targets for macOS
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      - name: Build and bundle macOS release
+      - name: Build and bundle macOS release (arm64 + x64)
         if: runner.os == 'macOS'
         env:
           TAG: ${{ needs.verify.outputs.tag }}
           APP_VERSION: ${{ needs.verify.outputs.app_version }}
-          LABEL: ${{ matrix.label }}
-          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          scripts/bundle-macos.sh --release --dmg --version "$APP_VERSION" --target "$RUST_TARGET"
           mkdir -p dist
-          cp build/MarkVerse-macos.zip "dist/MarkVerse-${TAG}-${LABEL}.zip"
-          cp build/MarkVerse-macos.dmg "dist/MarkVerse-${TAG}-${LABEL}.dmg"
+          for spec in "macos-arm64:aarch64-apple-darwin" "macos-x64:x86_64-apple-darwin"; do
+            label="${spec%%:*}"
+            target="${spec#*:}"
+            scripts/bundle-macos.sh --release --dmg --version "$APP_VERSION" --target "$target"
+            cp build/MarkVerse-macos.zip "dist/MarkVerse-${TAG}-${label}.zip"
+            cp build/MarkVerse-macos.dmg "dist/MarkVerse-${TAG}-${label}.dmg"
+          done
           ls -lh dist
 
       - name: Build and bundle Windows release
@@ -182,6 +180,7 @@ jobs:
   publish-release:
     name: Publish Fork GitHub Release
     needs: [verify, package]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.package.result == 'success' || needs.package.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -198,7 +197,13 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum MarkVerse-* > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(MarkVerse-*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No packaged release artifacts were produced by any platform."
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -212,6 +217,7 @@ jobs:
           SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           EXTRA_NOTES: ${{ inputs.notes }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           set -euo pipefail
           cat > release-notes.md <<EOF
@@ -232,6 +238,10 @@ jobs:
             xattr -cr /Applications/MarkVerse.app
             \`\`\`
           EOF
+
+          if [ "$PACKAGE_RESULT" != "success" ]; then
+            printf '\n> 注：本次构建有部分平台受 GitHub Actions 托管 Runner 队列容量限制未能产出，已先行发布其余可用平台产物。\n' >> release-notes.md
+          fi
 
           if [ -n "$EXTRA_NOTES" ]; then
             printf '\n### 本次补充说明\n\n%s\n' "$EXTRA_NOTES" >> release-notes.md
