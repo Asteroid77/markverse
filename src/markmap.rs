@@ -185,9 +185,7 @@ impl MarkmapLayout {
             }
         }
 
-        // 1b. Outgoing-side horizontal constraint (top-down by depth):
-        //     non-root branches always stay on the outgoing side of their parent's `○`
-        //     junction so dragging never makes a child collide with its parent's incoming edge.
+        // 2. Smart sibling subtree anti-overlap pass (bottom-up by depth).
         let mut children_of: std::collections::HashMap<usize, Vec<usize>> =
             std::collections::HashMap::new();
         for (idx, n) in out.nodes.iter().enumerate() {
@@ -211,51 +209,6 @@ impl MarkmapLayout {
             }
             result
         };
-
-        let mut order_top_down: Vec<usize> = (0..out.nodes.len()).collect();
-        order_top_down.sort_by_key(|&i| out.nodes[i].depth);
-        for idx in order_top_down {
-            let Some(pid) = out.nodes[idx].parent_id else {
-                continue;
-            };
-            let Some(&pidx) = id_to_idx.get(&pid) else {
-                continue;
-            };
-            // Only constrain children of non-root parents (root may branch left & right).
-            if out.nodes[pidx].depth == 0 {
-                continue;
-            }
-            let p_side = out.nodes[pidx].side;
-            let p_x = out.nodes[pidx].x;
-            let p_w = out.nodes[pidx].w;
-            let c_x = out.nodes[idx].x;
-            let c_w = out.nodes[idx].w;
-            let shift_x = match p_side {
-                NodeSide::Left => {
-                    let max_right = p_x - 28.0;
-                    if c_x + c_w > max_right {
-                        max_right - (c_x + c_w)
-                    } else {
-                        0.0
-                    }
-                }
-                NodeSide::Right | NodeSide::Center => {
-                    let min_left = p_x + p_w + 28.0;
-                    if c_x < min_left { min_left - c_x } else { 0.0 }
-                }
-            };
-            if shift_x != 0.0 {
-                for m in collect_subtree(idx, &children_of) {
-                    let n = &mut out.nodes[m];
-                    n.x += shift_x;
-                    if let Some((ref mut fx, _)) = n.fold_dot {
-                        *fx += shift_x;
-                    }
-                }
-            }
-        }
-
-        // 2. Smart sibling subtree anti-overlap pass (bottom-up by depth).
         let mut parent_indices: Vec<usize> = children_of
             .iter()
             .filter_map(|(&pidx, kids)| (kids.len() >= 2).then_some(pidx))
@@ -406,22 +359,25 @@ impl MarkmapLayout {
             {
                 let p = &self.nodes[pidx];
                 let c = &self.nodes[cidx];
-                // Non-root parents always exit from their dedicated outgoing `○` side;
-                // only root (`depth == 0`) adapts left/right dynamically.
-                let go_right = if p.depth >= 1 {
+                // Always originate from the parent's dedicated `○` outgoing junction
+                // (root in Balanced mode with no single fold_dot adapts left/right).
+                let exit_right = if p.fold_dot.is_some() || p.depth >= 1 {
                     p.side != NodeSide::Left
                 } else {
                     (c.x + c.w * 0.5) >= (p.x + p.w * 0.5)
                 };
-                e.x0 = if go_right { p.x + p.w } else { p.x };
+                e.x0 = if exit_right { p.x + p.w } else { p.x };
                 e.y0 = anchor_y(p);
-                e.x1 = if go_right { c.x } else { c.x + c.w };
+                // Attach to whichever side of the child is closer to the parent's `○` point.
+                let child_on_right = (c.x + c.w * 0.5) >= e.x0;
+                e.x1 = if child_on_right { c.x } else { c.x + c.w };
                 e.y1 = anchor_y(c);
-                let dir = if go_right { 1.0 } else { -1.0 };
-                let bend = (e.x1 - e.x0).abs().max(40.0) * 0.48 * dir;
-                e.cx0 = e.x0 + bend;
+                let out_dir = if exit_right { 1.0 } else { -1.0 };
+                let in_dir = if child_on_right { -1.0 } else { 1.0 };
+                let span = (e.x1 - e.x0).abs().max(48.0) * 0.48;
+                e.cx0 = e.x0 + span * out_dir;
                 e.cy0 = e.y0;
-                e.cx1 = e.x1 - bend;
+                e.cx1 = e.x1 + span * in_dir;
                 e.cy1 = e.y1;
             }
         }
@@ -1387,40 +1343,18 @@ pub fn render_markmap_svg_with_style(
             _ => e.stroke_width,
         };
         if style == MarkmapStyle::Elbow {
-            if let (Some(p), Some(c)) = (id_to_node.get(&e.parent_id), id_to_node.get(&e.child_id))
-            {
-                let h_overlap = p.x < c.x + c.w + 10.0 && c.x < p.x + p.w + 10.0;
-                if h_overlap {
-                    let pmx = p.x + p.w * 0.5;
-                    let cmx = c.x + c.w * 0.5;
-                    let (sy, ey) = if c.y + c.h * 0.5 < p.y + p.h * 0.5 {
-                        (p.y, c.y + c.h)
-                    } else {
-                        (p.y + p.h, c.y)
-                    };
-                    let my = (sy + ey) * 0.5;
-                    let _ = writeln!(
-                        svg,
-                        "<path d=\"M {pmx:.1} {sy:.1} L {pmx:.1} {my:.1} L {cmx:.1} {my:.1} L {cmx:.1} {ey:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />"
-                    );
-                } else {
-                    let dir = if e.x1 >= e.x0 { 1.0 } else { -1.0 };
-                    let trunk = 22.0_f32.min((e.x1 - e.x0).abs() * 0.5);
-                    let mid_x = e.x0 + trunk * dir;
-                    let _ = writeln!(
-                        svg,
-                        "<path d=\"M {:.1} {:.1} L {mid_x:.1} {:.1} L {mid_x:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
-                        e.x0, e.y0, e.y0, e.y1, e.x1, e.y1
-                    );
-                }
+            let dir = if e.cx0 >= e.x0 { 1.0 } else { -1.0 };
+            let trunk = if (e.x1 - e.x0) * dir >= 0.0 {
+                22.0_f32.min((e.x1 - e.x0).abs() * 0.5)
             } else {
-                let mid_x = (e.x0 + e.x1) * 0.5;
-                let _ = writeln!(
-                    svg,
-                    "<path d=\"M {:.1} {:.1} L {mid_x:.1} {:.1} L {mid_x:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
-                    e.x0, e.y0, e.y0, e.y1, e.x1, e.y1
-                );
-            }
+                22.0
+            };
+            let mid_x = e.x0 + trunk * dir;
+            let _ = writeln!(
+                svg,
+                "<path d=\"M {:.1} {:.1} L {mid_x:.1} {:.1} L {mid_x:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"{stroke_w:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.72\" />",
+                e.x0, e.y0, e.y0, e.y1, e.x1, e.y1
+            );
         } else {
             let _ = writeln!(
                 svg,
@@ -1701,8 +1635,8 @@ mod tests {
             b_bottom
         );
 
-        // 2. Drag BranchB far to the left of Root: edge should attach to Root's left face
-        //    and BranchB's right face.
+        // 2. Drag BranchB far to the left of Root: edge still originates from Root's `○`
+        //    outgoing junction (`root.x + root.w`) and attaches to BranchB's right face.
         let mut left_offsets = std::collections::HashMap::new();
         left_offsets.insert(b_id, (-600.0, 0.0));
         let left_layout = base.with_node_offsets(&left_offsets);
@@ -1713,7 +1647,7 @@ mod tests {
             .iter()
             .find(|e| e.child_id == b_id)
             .unwrap();
-        assert!((edge_b.x0 - root_node.x).abs() < 0.01);
+        assert!((edge_b.x0 - (root_node.x + root_node.w)).abs() < 0.01);
         assert!((edge_b.x1 - (left_b.x + left_b.w)).abs() < 0.01);
     }
 }
