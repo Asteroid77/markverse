@@ -316,7 +316,7 @@ pub struct Workbench {
     pub(in crate::desktop) entry_label_invalid: bool,
     pub(in crate::desktop) search_open: bool,
     pub(in crate::desktop) search_options: crate::search::Search,
-    prose_search_scope: Option<std::ops::Range<usize>>,
+    pub(in crate::desktop) prose_search_scope: Option<std::ops::Range<usize>>,
     pub(in crate::desktop) search_error: Option<String>,
     pub(in crate::desktop) replace_open: bool,
     pub(in crate::desktop) matches: Vec<Range<usize>>,

@@ -437,17 +437,30 @@ impl Workbench {
         }
     }
 
-    pub(super) fn search_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn search_view(&self, right_inset: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p().floating();
+        let has_any = self.ext_search_has_any_matches();
+        let can_replace = self.ext_search_can_replace(cx);
+        let counter_text = self.ext_search_counter_text();
+        let top_offset = if self.ext_host.has_open_drawer() {
+            if self.focus_mode { 54.0 } else { 92.0 }
+        } else if self.focus_mode {
+            10.0
+        } else {
+            48.0
+        };
         div()
             .id("floating-search")
             .occlude()
+            .on_hover(cx.listener(|s, hovered: &bool, _, _| {
+                s.ext_host.drawer_search.pointer_in_search_bar = *hovered;
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
             .on_scroll(|_, _, c| c.stop_propagation())
             .absolute()
-            .top(px(10.))
-            .right(px(20.))
-            .w(px(376.))
+            .top(px(top_offset))
+            .right(px(right_inset))
+            .w(px(392.))
             .p(px(8.))
             .flex()
             .flex_col()
@@ -474,15 +487,13 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .w(px(46.))
+                            .min_w(px(48.))
+                            .px(px(2.))
                             .text_center()
+                            .whitespace_nowrap()
                             .text_size(px(11.5))
                             .text_color(rgb(p.muted))
-                            .child(if self.matches.is_empty() {
-                                "0 / 0".into()
-                            } else {
-                                format!("{}/{}", self.match_index + 1, self.matches.len())
-                            }),
+                            .child(counter_text),
                     )
                     .child(
                         button(
@@ -494,7 +505,7 @@ impl Workbench {
                         )
                         .compact()
                         .quiet()
-                        .disabled(self.matches.is_empty())
+                        .disabled(!has_any)
                         .on_click(cx.listener(|s, _, w, c| s.next_match(false, w, c))),
                     )
                     .child(
@@ -507,7 +518,7 @@ impl Workbench {
                         )
                         .compact()
                         .quiet()
-                        .disabled(self.matches.is_empty())
+                        .disabled(!has_any)
                         .on_click(cx.listener(|s, _, w, c| s.next_match(true, w, c))),
                     )
                     .child(
@@ -538,54 +549,64 @@ impl Workbench {
                     ),
             )
             .child(
-                div().flex().items_center().gap(px(4.)).children(
-                    [
-                        (
-                            0,
-                            "Aa",
-                            crate::i18n::t(self.prefs.language).search_case_tooltip,
-                            self.search_options.case,
-                        ),
-                        (
-                            1,
-                            crate::i18n::t(self.prefs.language).search_whole_word_label,
-                            crate::i18n::t(self.prefs.language).search_whole_word_tooltip,
-                            self.search_options.words,
-                        ),
-                        (
-                            2,
-                            ".*",
-                            crate::i18n::t(self.prefs.language).search_regex_tooltip,
-                            self.search_options.regex,
-                        ),
-                        (
-                            3,
-                            crate::i18n::t(self.prefs.language).search_in_selection_label,
-                            crate::i18n::t(self.prefs.language).search_in_selection_tooltip,
-                            self.search_options.scoped,
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(index, label, tip, active)| {
-                        Button::new(("search-option", index))
-                            .cursor_pointer()
-                            .ghost()
-                            .h(px(24.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(if active { p.accent } else { p.edge }))
-                            .text_size(px(11.5))
-                            .text_color(rgb(if active { p.ink } else { p.muted }))
-                            .tooltip(tip)
-                            .label(label)
-                            .when(active, |b| b.bg(rgb(p.hover)))
-                            .on_click(
-                                cx.listener(move |s, _, w, c| s.toggle_search_option(index, w, c)),
-                            )
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(
+                        [
+                            (
+                                0,
+                                "Aa",
+                                crate::i18n::t(self.prefs.language).search_case_tooltip,
+                                self.search_options.case,
+                            ),
+                            (
+                                1,
+                                crate::i18n::t(self.prefs.language).search_whole_word_label,
+                                crate::i18n::t(self.prefs.language).search_whole_word_tooltip,
+                                self.search_options.words,
+                            ),
+                            (
+                                2,
+                                ".*",
+                                crate::i18n::t(self.prefs.language).search_regex_tooltip,
+                                self.search_options.regex,
+                            ),
+                            (
+                                3,
+                                crate::i18n::t(self.prefs.language).search_in_selection_label,
+                                crate::i18n::t(self.prefs.language).search_in_selection_tooltip,
+                                self.search_options.scoped,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(index, label, tip, active)| {
+                            Button::new(("search-option", index))
+                                .cursor_pointer()
+                                .ghost()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(if active { p.accent } else { p.edge }))
+                                .text_size(px(11.5))
+                                .text_color(rgb(if active { p.ink } else { p.muted }))
+                                .tooltip(tip)
+                                .label(label)
+                                .when(active, |b| b.bg(rgb(p.hover)))
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.toggle_search_option(index, w, c)
+                                }))
+                        }),
+                    )
+                    .when_some(self.ext_render_search_scope_toggle(p, cx), |d, btn| {
+                        d.child(btn)
                     }),
-                ),
             )
+            .when_some(self.ext_render_search_drawer_strip(p, cx), |d, strip| {
+                d.child(strip)
+            })
             .when_some(self.search_error.clone(), |d, error| {
                 d.child(
                     div()
@@ -616,19 +637,15 @@ impl Workbench {
                             )
                             .tone(ButtonTone::Secondary)
                             .scale(ButtonScale::Md)
-                            .disabled(self.matches.is_empty())
+                            .disabled(!can_replace)
                             .on_click(cx.listener(|s, _, w, c| s.replace_match(false, w, c))),
                         )
                         .child(
-                            UiButton::new(
-                                "replace-all",
-                                crate::i18n::t(self.prefs.language).search_replace_all_btn,
-                                p,
-                            )
-                            .tone(ButtonTone::Secondary)
-                            .scale(ButtonScale::Md)
-                            .disabled(self.matches.is_empty())
-                            .on_click(cx.listener(|s, _, w, c| s.replace_match(true, w, c))),
+                            UiButton::new("replace-all", self.ext_search_replace_all_label(), p)
+                                .tone(ButtonTone::Secondary)
+                                .scale(ButtonScale::Md)
+                                .disabled(!can_replace)
+                                .on_click(cx.listener(|s, _, w, c| s.replace_match(true, w, c))),
                         ),
                 )
             })

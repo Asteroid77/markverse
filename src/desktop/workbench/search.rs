@@ -26,22 +26,19 @@ impl Workbench {
                 }
             });
         }
+        self.ext_search_sync_drawer_bubble(suppress, c);
     }
-    pub(super) fn sync_writer_search_highlights(&self, c: &mut Context<Self>) {
+    pub(in crate::desktop) fn sync_writer_search_highlights(&self, c: &mut Context<Self>) {
         let active_id = self.active_tab().map(|t| t.id);
-        let active_idx = if self.search_open && !self.matches.is_empty() {
-            Some(self.match_index.min(self.matches.len().saturating_sub(1)))
-        } else {
-            None
-        };
+        let (show_main, main_active_idx) = self.ext_search_sync_highlights(c);
         for tab in &self.tabs {
-            let is_active = self.search_open && Some(tab.id) == active_id;
+            let is_active = show_main && Some(tab.id) == active_id;
             let next_matches = if is_active {
                 self.matches.clone()
             } else {
                 Vec::new()
             };
-            let next_active = if is_active { active_idx } else { None };
+            let next_active = if is_active { main_active_idx } else { None };
             tab.writer.update(c, |writer, c| {
                 if writer.search_matches != next_matches
                     || writer.search_active_match != next_active
@@ -53,7 +50,14 @@ impl Workbench {
             });
         }
     }
-    pub(super) fn capture_search_scope(&mut self, only_if_non_empty: bool, c: &Context<Self>) {
+    pub(in crate::desktop) fn capture_search_scope(
+        &mut self,
+        only_if_non_empty: bool,
+        c: &Context<Self>,
+    ) {
+        if self.ext_search_capture_scope(only_if_non_empty, c) {
+            return;
+        }
         let Some(entity) = self.active_writer() else {
             return;
         };
@@ -74,6 +78,14 @@ impl Workbench {
         }
     }
     pub(in crate::desktop) fn open_search(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let prev_locked = if self.search_open {
+            self.ext_host
+                .drawer_search
+                .locked_drawer_id()
+                .map(str::to_owned)
+        } else {
+            None
+        };
         self.cancel_input(w, c);
         let Some(writer) = self.active_writer() else {
             return;
@@ -85,6 +97,7 @@ impl Workbench {
                 wr.finish_prose_navigation(prev_rev, w, c);
             }
         });
+        self.ext_search_prepare_on_open(prev_locked, w, c);
         self.capture_search_scope(false, c);
         self.search_open = true;
         self.sync_writer_bubble_suppression(true, c);
@@ -98,67 +111,11 @@ impl Workbench {
         self.replace_open = true;
         c.notify();
     }
-    pub(super) fn find_matches(&mut self, c: &mut Context<Self>) {
-        let query = self.search.read(c).value();
-        let Some(writer) = self.active_writer() else {
-            self.matches.clear();
-            self.match_index = 0;
-            self.sync_writer_search_highlights(c);
-            return;
-        };
-        let prose_canvas = writer.read(c).uses_prose_canvas();
-        let outcome = if prose_canvas {
-            let scope = if self.search_options.scoped {
-                self.prose_search_scope.clone()
-            } else {
-                None
-            };
-            writer.read(c).prose.find_visual_matches_in_scope(
-                &self.search_options,
-                query.as_str(),
-                scope,
-            )
-        } else {
-            let source = writer.read(c).editor.document.source();
-            self.search_options.reconcile(source);
-            self.search_options.matches(source, query.as_str())
-        };
-        match outcome {
-            Ok(matches) => {
-                self.matches = matches;
-                self.search_error = None;
-            }
-            Err(error) => {
-                self.matches.clear();
-                self.search_error = Some(error);
-            }
-        }
-        self.match_index = self.match_index.min(self.matches.len().saturating_sub(1));
-        self.sync_writer_search_highlights(c);
-        c.notify();
+    pub(in crate::desktop) fn find_matches(&mut self, c: &mut Context<Self>) {
+        self.ext_search_recompute(c);
     }
     pub(super) fn reveal_match(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if let Some(range) = self.matches.get(self.match_index).cloned()
-            && let Some(writer) = self.active_writer()
-        {
-            writer.update(c, |writer, c| {
-                if writer.uses_prose_canvas() {
-                    let prev_rev = writer.prose.committed_revision();
-                    writer
-                        .prose
-                        .set_text_selection_no_reveal(range.start, range.end);
-                    writer.caret_placed = true;
-                    if writer.prose.committed_revision() != prev_rev {
-                        writer.after_prose_edit(w, c);
-                    } else {
-                        writer.reveal = true;
-                        c.notify();
-                    }
-                } else {
-                    writer.select_source(range, w, c);
-                }
-            });
-        }
+        self.ext_search_reveal_active(w, c);
     }
     pub(in crate::desktop) fn next_match(
         &mut self,
@@ -166,17 +123,7 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        if self.matches.is_empty() {
-            return;
-        }
-        self.match_index = if forward {
-            (self.match_index + 1) % self.matches.len()
-        } else {
-            (self.match_index + self.matches.len() - 1) % self.matches.len()
-        };
-        self.sync_writer_search_highlights(c);
-        self.reveal_match(w, c);
-        c.notify();
+        self.ext_search_step(forward, w, c);
     }
     pub(in crate::desktop) fn replace_match(
         &mut self,
@@ -184,62 +131,7 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        let Some(entity) = self.active_writer() else {
-            return;
-        };
-        if self.matches.is_empty() || entity.read(c).read_only {
-            return;
-        }
-        let replacement = self.replace.read(c).value().to_string();
-        if entity.read(c).is_prose_mode() {
-            if entity.read(c).prose.has_inline_reveal() {
-                entity.update(c, |writer, c| {
-                    let prev_rev = writer.prose.committed_revision();
-                    writer.prose.commit_inline_reveal();
-                    writer.finish_prose_navigation(prev_rev, w, c);
-                });
-                self.find_matches(c);
-            }
-            let targets: Vec<std::ops::Range<usize>> = if all {
-                self.matches.clone()
-            } else if let Some(r) = self.matches.get(self.match_index).cloned() {
-                vec![r]
-            } else {
-                return;
-            };
-            if targets.is_empty() {
-                return;
-            }
-            entity.update(c, |writer, c| {
-                if writer.prose.replace_visual_matches(&targets, &replacement) {
-                    writer.after_prose_edit(w, c);
-                }
-            });
-            self.find_matches(c);
-            return;
-        }
-        let result = self.search_options.replacement(
-            entity.read(c).editor.document.source(),
-            self.search.read(c).value().as_str(),
-            &replacement,
-            (!all).then_some(self.match_index),
-        );
-        let (range, replacement) = match result {
-            Ok(Some(edit)) => edit,
-            Ok(None) => return,
-            Err(error) => {
-                self.search_error = Some(error);
-                c.notify();
-                return;
-            }
-        };
-        entity.update(c, |writer, c| {
-            writer.editor.cancel_composition();
-            let _ = writer.editor.document.replace(range, &replacement);
-            writer.editor.reproject();
-            writer.select_source(writer.editor.document.selection().range(), w, c);
-        });
-        self.find_matches(c);
+        self.ext_search_replace(all, w, c);
     }
     pub(in crate::desktop) fn toggle_search_option(
         &mut self,

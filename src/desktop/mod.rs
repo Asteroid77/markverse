@@ -144,6 +144,7 @@ actions!(
         PreviousDocument,
         Search,
         OpenReplace,
+        ToggleSearchDrawerScope,
         FolderSearch,
         Appearance,
         ToggleSidebar,
@@ -274,6 +275,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextDocument, Some("MarkVerse")),
         KeyBinding::new("ctrl-shift-tab", PreviousDocument, Some("MarkVerse")),
         KeyBinding::new("escape", Dismiss, Some("MarkVerse")),
+        KeyBinding::new("alt-d", ToggleSearchDrawerScope, Some("MarkVerseSearch")),
     ]);
 }
 

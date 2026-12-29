@@ -268,6 +268,7 @@ impl Workbench {
         self.revert_language_preview(w, c);
         self.search_open = false;
         self.prose_search_scope = None;
+        self.ext_host.drawer_search.clear_session();
         self.sync_writer_bubble_suppression(false, c);
         self.matches.clear();
         self.search_options.clear_scope();
@@ -390,6 +391,7 @@ impl Workbench {
         self.revert_language_preview(w, c);
         self.search_open = false;
         self.prose_search_scope = None;
+        self.ext_host.drawer_search.clear_session();
         self.sync_writer_bubble_suppression(false, c);
         self.matches.clear();
         self.search_options.clear_scope();
@@ -531,6 +533,7 @@ impl Workbench {
             self.active = 0;
             self.search_open = false;
             self.prose_search_scope = None;
+            self.ext_host.drawer_search.clear_session();
             self.sync_writer_bubble_suppression(false, c);
             self.toc_narrow_open = false;
             self.toc_hover = false;

@@ -8,6 +8,7 @@ pub(crate) mod chart_card;
 pub(crate) mod chart_modal;
 pub(crate) mod chart_preview;
 pub(crate) mod drawer_overlay;
+pub(crate) mod drawer_search;
 pub(crate) mod glossary_modal;
 pub(crate) mod host;
 pub(crate) mod left_panel;

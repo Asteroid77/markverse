@@ -83,6 +83,11 @@ pub(in crate::desktop) fn render_left_body_and_drawer_sections(
         } else {
             for (idx, meta) in drawers.iter().enumerate() {
                 let is_active = open_id == Some(meta.id.as_str());
+                let search_hits = if wb.search_open {
+                    wb.ext_host.drawer_search.drawer_hit_count(&meta.id)
+                } else {
+                    0
+                };
                 let open_target = meta.id.clone();
                 let del_id = meta.id.clone();
                 let del_title = meta.title.clone();
@@ -139,6 +144,20 @@ pub(in crate::desktop) fn render_left_body_and_drawer_sections(
                                 .text_color(rgb(title_fg))
                                 .child(meta.title.clone()),
                         )
+                        .when(search_hits > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(999.))
+                                    .bg(p.accent_soft(if p.dark { 0.24 } else { 0.14 }))
+                                    .text_size(px((ui - 2.5).max(10.)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.accent))
+                                    .child(search_hits.to_string()),
+                            )
+                        })
                         .child(
                             div()
                                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())

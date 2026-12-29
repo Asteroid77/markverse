@@ -115,6 +115,7 @@ pub(in crate::desktop) fn render_drawer_overlay(
                 || s.ext_host.glossary_modal_open
                 || s.ext_host.chart_modal_open
                 || s.panel.is_some()
+                || s.ext_host.drawer_search.pointer_in_search_bar
                 || s.ext_host
                     .term_popover
                     .as_ref()
@@ -122,12 +123,15 @@ pub(in crate::desktop) fn render_drawer_overlay(
             {
                 return;
             }
-            // Protect the 3px protruding left edge of `#ext-drawer-resize-handle`, and in
-            // normal (non-90%) width leave clicks on the left sidebar / TOC / drawer rail
-            // unobstructed so switching/adding drawers or dragging the split never flash-closes.
+            // Protect the 3px protruding left edge of `#ext-drawer-resize-handle`, the
+            // floating search bar rendered above the drawer, and (in non-90% width) the
+            // left sidebar / TOC / drawer rail.
             let mx = f32::from(ev.position.x);
             let my = f32::from(ev.position.y);
             if mx >= sheet_left_x - 6.0 && my >= top_y && my <= sheet_bottom_y {
+                return;
+            }
+            if s.search_open && mx >= vw - 424.0 && my >= top_y && my <= top_y + 260.0 {
                 return;
             }
             let was_expanded = s.ext_host.drawer_expanded_90;

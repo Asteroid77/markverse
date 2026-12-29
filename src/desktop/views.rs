@@ -4111,6 +4111,8 @@ impl Render for Workbench {
             .id("markverse")
             .key_context(if has_modal {
                 "MarkVerseModal"
+            } else if self.search_open {
+                "MarkVerse MarkVerseSearch"
             } else {
                 "MarkVerse"
             })
@@ -4315,6 +4317,9 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|s, _: &Search, w, c| s.open_search(w, c)))
             .on_action(cx.listener(|s, _: &OpenReplace, w, c| s.open_replace(w, c)))
+            .on_action(cx.listener(|s, _: &ToggleSearchDrawerScope, w, c| {
+                s.ext_toggle_search_drawer_scope(w, c);
+            }))
             .on_action(cx.listener(|s, _: &FolderSearch, w, c| s.open_folder_search(w, c)))
             .on_action(cx.listener(|s, _: &Appearance, w, c| {
                 s.settings_tab = 0;
@@ -4814,7 +4819,6 @@ impl Render for Workbench {
                                         },
                                     ),
                             )
-                            .when(self.search_open, |d| d.child(self.search_view(cx)))
                             .when(!self.focus_mode, |d| {
                                 d.child(self.footer(chrome_opacity, wide_canvas, has_left_rail, cx))
                             }),
@@ -5139,6 +5143,14 @@ impl Render for Workbench {
                 },
                 |d, overlay| d.child(overlay),
             )
+            .when(self.search_open, |d| {
+                let right_inset = if self.ext_host.has_open_drawer() {
+                    20.0
+                } else {
+                    graph_drawer_w + ai_drawer_w + ai_review_w + 20.0
+                };
+                d.child(self.search_view(right_inset, cx))
+            })
             .children(panel)
             .when_some(
                 crate::desktop::ext::drawer_overlay::render_ext_resize_capture_overlay(self, cx),

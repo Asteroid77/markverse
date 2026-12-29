@@ -48,7 +48,7 @@ const GLOSSARY_DOC_DEBOUNCE_MS: u64 = 600;
 const TERM_HOVER_DELAY_MS: u64 = 160;
 const TERM_LEAVE_GRACE_MS: u64 = 140;
 
-type FileStamp = Option<(SystemTime, u64)>;
+pub(super) type FileStamp = Option<(SystemTime, u64)>;
 
 fn stat_file_stamp(path: &Path) -> FileStamp {
     let meta = std::fs::metadata(path).ok()?;
@@ -68,9 +68,9 @@ pub(super) struct TermPopoverState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ActiveDocKey {
-    tab_id: usize,
-    doc_path: Option<PathBuf>,
-    workspace_root: Option<PathBuf>,
+    pub(super) tab_id: usize,
+    pub(super) doc_path: Option<PathBuf>,
+    pub(super) workspace_root: Option<PathBuf>,
 }
 
 pub(crate) struct ExtHost {
@@ -81,10 +81,11 @@ pub(crate) struct ExtHost {
     global_glossary_path: Option<PathBuf>,
 
     // Active document context for sidecar drawers.
-    active_doc: Option<ActiveDocKey>,
+    pub(super) active_doc: Option<ActiveDocKey>,
     pub(super) drawers: Vec<DrawerMeta>,
     /// In-memory sidecar drawers for unsaved draft tabs (or failed partial migrations).
-    memory_drawers: HashMap<usize, Vec<(DrawerMeta, String)>>,
+    pub(super) memory_drawers: HashMap<usize, Vec<(DrawerMeta, String)>>,
+    pub(crate) drawer_search: super::drawer_search::DrawerSearchState,
 
     // Floating right-side drawer editor state.
     pub(super) open_drawer_id: Option<String>,
@@ -226,6 +227,7 @@ impl ExtHost {
             active_doc: None,
             drawers: Vec::new(),
             memory_drawers: HashMap::new(),
+            drawer_search: super::drawer_search::DrawerSearchState::default(),
             open_drawer_id: None,
             open_drawer_doc: None,
             drawer_writer: None,
@@ -312,6 +314,11 @@ impl ExtHost {
     /// Whether any extension modal dialog (glossary, chart, or drawer delete confirmation) is active.
     pub(crate) fn has_modal_open(&self) -> bool {
         self.glossary_modal_open || self.chart_modal_open || self.drawer_delete_confirm.is_some()
+    }
+
+    /// Whether a floating sidecar drawer is currently open.
+    pub(crate) fn has_open_drawer(&self) -> bool {
+        self.open_drawer_id.is_some()
     }
 
     pub(crate) fn max_left_drawer_height(&self, viewport_h: f32) -> f32 {
@@ -621,6 +628,7 @@ impl Workbench {
         if key_changed {
             // Flush any unsaved edits & uncommitted title in the currently open drawer first.
             let flush_ok = self.ext_flush_drawer_now(cx).is_ok();
+            self.ext_host.drawer_search.clear_cache();
             self.ext_clear_term_popover(cx);
             self.ext_host.glossary_modal_open = false;
             self.ext_host.glossary_delete_confirm = None;
@@ -1279,20 +1287,34 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.ext_open_drawer_with_focus(drawer_id, true, w, cx);
+    }
+
+    /// Open `drawer_id`, optionally transferring keyboard focus to its editor (`focus_drawer`).
+    /// Returns `true` if the drawer is now open and backed by a live `drawer_writer`.
+    pub(super) fn ext_open_drawer_with_focus(
+        &mut self,
+        drawer_id: &str,
+        focus_drawer: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.ext_host.drawer_last_outside_closed = None;
         if self.ext_host.open_drawer_id.as_deref() == Some(drawer_id)
             && self.ext_host.open_drawer_doc == self.ext_host.active_doc
             && let Some(ref dw) = self.ext_host.drawer_writer
         {
-            dw.update(cx, |wr, c| wr.focus(w, c));
-            return;
+            if focus_drawer {
+                dw.update(cx, |wr, c| wr.focus(w, c));
+            }
+            return true;
         }
         if self.ext_flush_drawer_now(cx).is_err() {
-            return;
+            return false;
         }
         self.ext_clear_term_popover(cx);
         let Some(key) = self.ext_host.active_doc.clone() else {
-            return;
+            return false;
         };
         let Some(meta) = self
             .ext_host
@@ -1301,7 +1323,7 @@ impl Workbench {
             .find(|d| d.id == drawer_id)
             .cloned()
         else {
-            return;
+            return false;
         };
 
         let is_mem_drawer =
@@ -1319,7 +1341,7 @@ impl Workbench {
                 Err(err) => {
                     self.notice = Some(format!("打开抽屉失败：{err}"));
                     cx.notify();
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -1338,8 +1360,10 @@ impl Workbench {
         let main_doc_path = key.doc_path.clone();
         let main_ws_root = key.workspace_root.clone();
         let charts = Arc::clone(&self.ext_host.charts);
+        let suppress_bubble = self.search_open;
         writer.update(cx, |wr, _| {
             wr.read_only = false;
+            wr.suppress_bubble = suppress_bubble;
             wr.base_dir = base_dir;
             wr.image_cache = image_cache;
             wr.ext_doc_path = main_doc_path;
@@ -1364,7 +1388,21 @@ impl Workbench {
                     && (r.has_unsynced_prose() || cur_revs.0 != wb.ext_host.drawer_last_saved_rev)
                 {
                     wb.ext_host.drawer_last_scheduled_revs = cur_revs;
+                    if let Some(id) = wb.ext_host.open_drawer_id.clone() {
+                        wb.ext_host.drawer_search.invalidate_drawer(&id);
+                    }
                     wb.ext_schedule_drawer_save(c);
+                    if wb.search_open {
+                        wb.find_matches(c);
+                    }
+                }
+            }
+            Changed::Selection => {
+                if wb.search_open && wb.ext_host.drawer_search.is_drawer_locked() {
+                    wb.capture_search_scope(true, c);
+                    if wb.search_options.scoped {
+                        wb.find_matches(c);
+                    }
                 }
             }
             Changed::HoverTerm(hit) => {
@@ -1447,12 +1485,15 @@ impl Workbench {
             .drawer_title_input
             .update(cx, |s, c| s.set_value(meta.title.clone(), w, c));
         self.ext_sync_drawer_writer_prefs(cx);
-        writer.update(cx, |wr, c| wr.focus(w, c));
+        if focus_drawer {
+            writer.update(cx, |wr, c| wr.focus(w, c));
+        }
         cx.notify();
+        true
     }
 
     /// Handle clicking a row in the left-rail "抽屉区": toggles closed if already open,
-    /// or switches directly to the clicked drawer.
+    /// or switches directly to the clicked drawer (auto-locking search when `Ctrl+F` is open).
     pub(in crate::desktop) fn ext_toggle_or_open_drawer_from_list(
         &mut self,
         drawer_id: &str,
@@ -1471,11 +1512,21 @@ impl Workbench {
             self.ext_close_drawer(w, cx);
             return;
         }
+        if self.search_open {
+            self.ext_search_jump_to_drawer(drawer_id, false, false, w, cx);
+            return;
+        }
         self.ext_open_drawer(drawer_id, w, cx);
     }
 
     pub(in crate::desktop) fn ext_close_drawer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ext_close_drawer_internal(true, false, w, cx);
+    }
+
+    /// Close the open drawer without moving keyboard focus (used when jumping from drawer
+    /// search back to main document matches so focus stays in `#floating-search`).
+    pub(super) fn ext_close_drawer_keep_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ext_close_drawer_internal(false, false, w, cx);
     }
 
     /// Close the open drawer when the user clicks outside `#ext-drawer-sheet`.
@@ -1505,13 +1556,31 @@ impl Workbench {
         }
         let prev_id = self.ext_host.open_drawer_id.clone();
         self.ext_host.clear_open_drawer_state();
+        self.ext_host.drawer_search.open_drawer_matches.clear();
+        self.ext_host.drawer_search.open_drawer_prose_scope = None;
+        if let Some(ref id) = prev_id {
+            self.ext_host.drawer_search.invalidate_drawer(id);
+        }
         self.ext_host.drawer_last_outside_closed = if record_outside_close {
             prev_id.map(|id| (id, std::time::Instant::now()))
         } else {
             None
         };
         self.ext_clear_term_popover(cx);
-        if restore_main_focus {
+        if self.search_open {
+            if self.ext_host.drawer_search.is_drawer_locked() {
+                self.ext_host.drawer_search.scope = super::drawer_search::DrawerSearchScope::All;
+                self.ext_host.drawer_search.cursor = super::drawer_search::ActiveSearchCursor::None;
+                self.find_matches(cx);
+            } else if matches!(
+                self.ext_host.drawer_search.cursor,
+                super::drawer_search::ActiveSearchCursor::Drawer { .. }
+            ) {
+                self.ext_host.drawer_search.cursor = super::drawer_search::ActiveSearchCursor::None;
+                self.sync_writer_search_highlights(cx);
+            }
+        }
+        if restore_main_focus && !self.search_open {
             self.focus_writer(w, cx);
         }
         cx.notify();
@@ -1547,6 +1616,9 @@ impl Workbench {
             let next_source = wr.is_prose_mode();
             wr.mode(next_source, false, w, c);
         });
+        if self.search_open {
+            self.find_matches(cx);
+        }
         cx.notify();
     }
 
@@ -1634,6 +1706,10 @@ impl Workbench {
             }
         }
         false
+    }
+
+    pub(super) fn ext_schedule_drawer_save_from_search(&mut self, cx: &mut Context<Self>) {
+        self.ext_schedule_drawer_save(cx);
     }
 
     fn ext_schedule_drawer_save(&mut self, cx: &mut Context<Self>) {
@@ -1926,9 +2002,15 @@ impl Workbench {
         if deleting_open {
             self.ext_host.clear_open_drawer_state();
             self.ext_clear_term_popover(cx);
-            self.focus_writer(w, cx);
+            if !self.search_open {
+                self.focus_writer(w, cx);
+            }
         }
+        self.ext_host.drawer_search.invalidate_drawer(&drawer_id);
         self.ext_reload_drawers_list();
+        if self.search_open {
+            self.find_matches(cx);
+        }
         self.notice = Some("已删除抽屉".into());
         cx.notify();
     }
@@ -3544,9 +3626,9 @@ impl Workbench {
             self.ext_clear_term_popover(cx);
             return true;
         }
-        // Workbench panels (Lightbox, Link editor, Code language picker, Settings, etc.)
-        // render above the floating drawer sheet, so Esc / dismiss must close them first.
-        if self.panel.is_some() {
+        // Workbench panels and the floating find/replace bar render above the floating
+        // drawer sheet, so Esc / dismiss must close them first before closing the drawer.
+        if self.panel.is_some() || self.search_open {
             return false;
         }
         if self.ext_host.open_drawer_id.is_some() {
