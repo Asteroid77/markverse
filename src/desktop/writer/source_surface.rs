@@ -1203,10 +1203,10 @@ pub(super) fn selection_rects(rows: &[Row], range: Range<usize>) -> Vec<Bounds<P
         let lh = f32::from(row.line_height).max(1.0);
         let start_row = (f32::from(a.y) / lh).round().max(0.0) as usize;
         let end_row = (f32::from(b.y) / lh).round().max(0.0) as usize;
-        for row_idx in start_row..=end_row {
-            let y = row.line_height * (row_idx as f32);
-            let x = if row_idx == start_row { a.x } else { px(0.) };
-            let right = if row_idx == end_row {
+        for visual_row in start_row..=end_row {
+            let y = row.line_height * visual_row as f32;
+            let x = if visual_row == start_row { a.x } else { px(0.) };
+            let right = if visual_row == end_row {
                 b.x
             } else {
                 row.shape.width()

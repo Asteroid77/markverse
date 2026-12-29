@@ -1899,3 +1899,57 @@ fn set_preedit_deduplicates_identical_frames_without_bumping_revision() {
     assert!(eng.preedit().is_none());
     assert!(!eng.set_preedit(""));
 }
+
+#[test]
+fn auto_pairs_manual_wrap_paren_bold_leave_and_triple_delims() {
+    // 1. Manual wrap: type `1`, move before `1`, type `` ` ``, move after `1`, type `` ` `` -> inline code `1`
+    let mut eng = ProseEngine::from_markdown("");
+    eng.set_auto_pairs(true);
+    eng.insert_text("1");
+    eng.set_text_selection(1, 1);
+    eng.insert_text("`");
+    assert_eq!(eng.doc().child(0).text_content(), "`1");
+    let end_pos = 1 + "`1".len();
+    eng.set_text_selection(end_pos, end_pos);
+    eng.insert_text("`");
+    let p0 = eng.doc().child(0);
+    assert_eq!(p0.text_content(), "1");
+    assert!(
+        p0.child(0).marks().iter().any(|m| m.ty().name() == "code"),
+        "manual wrap with backticks must render inline code instead of emitting an extra backtick"
+    );
+
+    // 2. `(**bold**)` leaving right must NOT pull caret backwards into `bo|ld`
+    let mut eng2 = ProseEngine::from_markdown("");
+    eng2.set_auto_pairs(true);
+    eng2.insert_text("(");
+    eng2.insert_text("*");
+    eng2.insert_text("*");
+    eng2.insert_text("bold");
+    assert_eq!(eng2.doc().child(0).text_content(), "(**bold**)");
+    let before_leave = eng2.selection().head();
+    // Move caret past `**` (by 2) or to end of paragraph — must move forward, never backward.
+    let target = before_leave + 2;
+    eng2.set_text_selection(target, target);
+    assert!(
+        eng2.selection().head() >= before_leave,
+        "leaving `(**bold**)` must never pull caret backward (was {}, now {})",
+        before_leave,
+        eng2.selection().head()
+    );
+
+    // 3. Typing `***` or `~~~` must not leave a stray 4th delimiter
+    let mut eng3 = ProseEngine::from_markdown("");
+    eng3.set_auto_pairs(true);
+    eng3.insert_text("*");
+    eng3.insert_text("*");
+    eng3.insert_text("*");
+    assert_eq!(eng3.doc().child(0).text_content(), "***");
+
+    let mut eng4 = ProseEngine::from_markdown("");
+    eng4.set_auto_pairs(true);
+    eng4.insert_text("~");
+    eng4.insert_text("~");
+    eng4.insert_text("~");
+    assert_eq!(eng4.doc().child(0).text_content(), "~~~");
+}

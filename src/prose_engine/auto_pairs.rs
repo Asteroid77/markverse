@@ -335,6 +335,9 @@ impl ProseEngine {
             return AutoPairOutcome::Continue;
         }
         let in_code = self.in_code_block();
+        if in_code && !BRACKET_PAIRS.iter().any(|&(o, c)| o == ch || c == ch) {
+            return AutoPairOutcome::Continue;
+        }
         let parent = rpos.parent();
         let full = parent.text_content();
         let byte_pos = pm_offset_to_text_byte(parent, rpos.parent_offset).min(full.len());
@@ -342,9 +345,7 @@ impl ProseEngine {
         let after = &full[byte_pos..];
         let prev_char = before.chars().next_back();
         let next_char = after.chars().next();
-        let escaped = is_escaped_byte(full.as_bytes(), byte_pos);
-
-        if escaped {
+        if is_escaped_byte(full.as_bytes(), byte_pos) {
             return AutoPairOutcome::Continue;
         }
 
@@ -412,7 +413,7 @@ impl ProseEngine {
                         && !is_closing_unclosed_delim(before, "*")
                         && !is_closing_unclosed_delim(before, "**")
                     {
-                        // Fresh `*` -> `*|*`
+                        // Fresh `*` -> `*|*` (skip when manually closing an earlier `*`/`**`).
                         if self.insert_pair_at(from, "**", 1) {
                             return AutoPairOutcome::Handled;
                         }
@@ -476,7 +477,7 @@ impl ProseEngine {
                             double,
                         )
                     {
-                        // 2nd `~` or `=` -> `~~|~~` / `==|==`
+                        // 2nd `~` or `=` -> `~~|~~` / `==|==` (skip when manually closing).
                         let triple = if ch == '~' { "~~~" } else { "===" };
                         if self.insert_pair_at(from, triple, 1) {
                             return AutoPairOutcome::Handled;
