@@ -457,7 +457,14 @@ impl Element for ProseTailHook {
                     }
                     writer.jump_to_top = false;
                     writer.reveal = false;
-                } else if is_virtualized && !writer.virtual_reveal_retried {
+                } else if is_virtualized
+                    && !writer.virtual_reveal_retried
+                    && writer
+                        .prose
+                        .selection()
+                        .as_custom::<crate::rich_editor::tables::CellSelection>()
+                        .is_none()
+                {
                     // Caret block fell outside this frame's virtualized slice (e.g. after a large
                     // multi-block paste or height-estimate shift): jump to its estimated offset
                     // and retry reveal once on the next frame so it renders immediately.
