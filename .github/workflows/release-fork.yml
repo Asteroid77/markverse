@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      include_macos:
+        description: "Also build macOS arm64 + x64 artifacts (off by default)"
+        required: false
+        default: false
+        type: boolean
       notes:
         description: "Optional extra release notes (Markdown)"
         required: false
@@ -37,6 +42,7 @@ jobs:
       app_version: ${{ steps.meta.outputs.app_version }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,6 +53,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_INCLUDE_MACOS: ${{ inputs.include_macos }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -69,12 +76,18 @@ jobs:
           if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$SUFFIX" == *-* ]]; then
             PRERELEASE="true"
           fi
-          echo "Resolved tag=${TAG}, app_version=${CARGO_VERSION}, short_sha=${SHORT_SHA}, prerelease=${PRERELEASE}"
+          if [ "$INPUT_INCLUDE_MACOS" = "true" ]; then
+            MATRIX='{"include":[{"os":"windows-latest","label":"windows-x64"},{"os":"ubuntu-24.04","label":"linux-x64"},{"os":"macos-latest","label":"macos-universal"}]}'
+          else
+            MATRIX='{"include":[{"os":"windows-latest","label":"windows-x64"},{"os":"ubuntu-24.04","label":"linux-x64"}]}'
+          fi
+          echo "Resolved tag=${TAG}, app_version=${CARGO_VERSION}, short_sha=${SHORT_SHA}, prerelease=${PRERELEASE}, include_macos=${INPUT_INCLUDE_MACOS}"
           {
             printf 'tag=%s\n' "$TAG"
             printf 'app_version=%s\n' "$CARGO_VERSION"
             printf 'short_sha=%s\n' "$SHORT_SHA"
             printf 'prerelease=%s\n' "$PRERELEASE"
+            printf 'matrix=%s\n' "$MATRIX"
           } >> "$GITHUB_OUTPUT"
 
       - run: rustup show active-toolchain
@@ -91,14 +104,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            label: macos-universal
-          - os: windows-latest
-            label: windows-x64
-          - os: ubuntu-24.04
-            label: linux-x64
+      matrix: ${{ fromJson(needs.verify.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -220,6 +226,13 @@ jobs:
           PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          macos_files=(dist/MarkVerse-*-macos-*)
+          HAS_MACOS="false"
+          if [ "${#macos_files[@]}" -gt 0 ]; then
+            HAS_MACOS="true"
+          fi
+
           cat > release-notes.md <<EOF
           ## MarkVerse Fork \`${TAG}\`
 
@@ -228,16 +241,27 @@ jobs:
 
           ### 下载说明
           - **Windows (x64)**：推荐新手用 \`MarkVerse-${TAG}-windows-x64-setup.exe\` 安装包；免安装尝鲜可用 \`MarkVerse-${TAG}-windows-x64-portable.zip\` 解压即用。
-          - **macOS**：Apple Silicon (M1/M2/M3/M4) 下 \`macos-arm64.dmg\`，Intel 机型下 \`macos-x64.dmg\`。
           - **Linux (x64)**：下载 \`MarkVerse-${TAG}-linux-x64.tar.gz\` 解压运行 \`markverse\`。
+          EOF
+
+          if [ "$HAS_MACOS" = "true" ]; then
+            printf '%s\n' "- **macOS**：Apple Silicon (M1/M2/M3/M4) 下 \`macos-arm64.dmg\`，Intel 机型下 \`macos-x64.dmg\`。" >> release-notes.md
+          fi
+
+          cat >> release-notes.md <<EOF
 
           ### 首次启动提示（开源自编译未签名）
           - **Windows**：首次打开若弹出 SmartScreen「Windows 已保护你的电脑」，点击 **更多信息 → 仍要运行**。
-          - **macOS**：首次打开若提示无法验证开发者或已损坏，在终端执行一次：
-            \`\`\`sh
-            xattr -cr /Applications/MarkVerse.app
-            \`\`\`
           EOF
+
+          if [ "$HAS_MACOS" = "true" ]; then
+            cat >> release-notes.md <<'EOF'
+          - **macOS**：首次打开若提示无法验证开发者或已损坏，在终端执行一次：
+            ```sh
+            xattr -cr /Applications/MarkVerse.app
+            ```
+          EOF
+          fi
 
           if [ "$PACKAGE_RESULT" != "success" ]; then
             printf '\n> 注：本次构建有部分平台受 GitHub Actions 托管 Runner 队列容量限制未能产出，已先行发布其余可用平台产物。\n' >> release-notes.md
