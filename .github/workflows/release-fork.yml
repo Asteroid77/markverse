@@ -67,8 +67,8 @@ jobs:
           else
             TAG="ext-v${CARGO_VERSION}"
           fi
-          if [[ ! "$TAG" =~ ^ext-v[0-9A-Za-z._-]+$ ]]; then
-            echo "::error::Fork release tag '${TAG}' must start with 'ext-v' (e.g. ext-v${CARGO_VERSION}) so it never collides with upstream v*.*.* tags."
+          if [[ ! "$TAG" =~ ^ext-v[0-9]+\.[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Fork release tag '${TAG}' must match ext-v<major>.<minor>[.<patch>[.<rev>]][-<pre>] (e.g. ext-v${CARGO_VERSION}.1) so in-app Fork updates parse it cleanly."
             exit 1
           fi
           SUFFIX="${TAG#ext-v}"
@@ -96,6 +96,8 @@ jobs:
       - run: cargo test --locked -p markverse-rich-editor
       - run: cargo test --locked -p markverse-ext-knowledge
       - run: cargo test --locked --no-default-features
+        env:
+          MARKVERSE_FORK_TAG: ${{ steps.meta.outputs.tag }}
 
   package:
     name: Package (${{ matrix.label }})
@@ -121,6 +123,7 @@ jobs:
         env:
           TAG: ${{ needs.verify.outputs.tag }}
           APP_VERSION: ${{ needs.verify.outputs.app_version }}
+          MARKVERSE_FORK_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -139,11 +142,12 @@ jobs:
         env:
           TAG: ${{ needs.verify.outputs.tag }}
           APP_VERSION: ${{ needs.verify.outputs.app_version }}
+          MARKVERSE_FORK_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           scripts/bundle-windows.ps1 -Release
           New-Item -ItemType Directory -Force dist | Out-Null
           $tag = $env:TAG
-          $ver = $env:APP_VERSION
+          $innoVer = ($tag -replace '^ext-v', '')
           Copy-Item build/MarkVerse-windows.zip "dist/MarkVerse-$tag-windows-x64-portable.zip" -Force
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
           if (-not $iscc) {
@@ -151,7 +155,7 @@ jobs:
             if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
           }
           if (-not $iscc) { throw 'Inno Setup (ISCC.exe) not found on runner' }
-          & $iscc "/DAppVersion=$ver" "/DOutputBaseFilename=MarkVerse-$tag-windows-x64-setup" "scripts/windows-installer.iss"
+          & $iscc "/DAppVersion=$innoVer" "/DOutputBaseFilename=MarkVerse-$tag-windows-x64-setup" "scripts/windows-installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           Get-ChildItem dist | Format-Table Name, Length
 
@@ -169,6 +173,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          MARKVERSE_FORK_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           set -euo pipefail
           scripts/bundle-linux.sh --release

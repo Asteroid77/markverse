@@ -4,27 +4,6 @@ use super::{UpdateDownloadState, Workbench};
 use gpui_kit::*;
 
 impl Workbench {
-    /// Switch update source (`GitHub` <-> `Cnb`), persist, and immediately refresh
-    /// release metadata and changelogs from the newly selected source.
-    pub(in crate::desktop) fn set_update_source(
-        &mut self,
-        source: crate::updater::UpdateSource,
-        cx: &mut Context<Self>,
-    ) {
-        if self.prefs.update_source == source && self.update.fetched_source == Some(source) {
-            return;
-        }
-        self.prefs.update_source = source;
-        self.persist_preferences(cx);
-        self.update.generation = self.update.generation.wrapping_add(1);
-        self.update.releases.clear();
-        self.update.expanded_tag = None;
-        self.update.error = None;
-        self.update.fetched_source = None;
-        self.update.download = UpdateDownloadState::Idle;
-        self.check_for_updates(cx);
-    }
-
     pub(in crate::desktop) fn toggle_update_prerelease(&mut self, cx: &mut Context<Self>) {
         self.prefs.update_include_prerelease = !self.prefs.update_include_prerelease;
         self.persist_preferences(cx);
@@ -53,7 +32,7 @@ impl Workbench {
         {
             return;
         }
-        let source = self.prefs.update_source;
+        let source = self.prefs.update_source.effective();
         self.update.generation = self.update.generation.wrapping_add(1);
         let generation = self.update.generation;
         self.update.checking = true;
@@ -92,7 +71,7 @@ impl Workbench {
     /// Fetch the release list and changelogs from the currently configured update
     /// source on a background worker thread.
     pub(in crate::desktop) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let source = self.prefs.update_source;
+        let source = self.prefs.update_source.effective();
         self.update.generation = self.update.generation.wrapping_add(1);
         let generation = self.update.generation;
         self.update.checking = true;

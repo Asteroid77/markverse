@@ -1,13 +1,13 @@
-//! Pure-Rust software updater core for MarkVerse.
+//! Pure-Rust software updater core for the MarkVerse Fork (`Asteroid77/markverse`).
 //!
-//! Supports dual update channels:
-//! - **Official (GitHub)**: `https://api.github.com/repos/markverse-app/markverse/releases`
-//! - **CNB Mirror (China)**: `https://cnb.cool/xddcode/markverse/-/releases`
+//! Exclusively tracks Fork `ext-v*` releases on GitHub (`Asteroid77/markverse`) so
+//! in-app updates never fetch upstream `markverse-app/markverse` or CNB releases
+//! and overwrite Fork features.
 //!
-//! Version parsing, SemVer comparison, JSON release parsing, platform asset
-//! selection, and SHA-256 checksum parsing are pure Rust with zero UI coupling
-//! so they run under `--no-default-features` unit tests. Network fetching and
-//! streaming download live behind `#[cfg(feature = "desktop")]`.
+//! Version parsing, 4-segment Fork SemVer comparison, JSON/Atom release parsing,
+//! platform asset selection, and SHA-256 checksum parsing are pure Rust with zero
+//! UI coupling so they run under `--no-default-features` unit tests. Network
+//! fetching and streaming download live behind `#[cfg(feature = "desktop")]`.
 
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -17,27 +17,38 @@ use std::{
     path::PathBuf,
 };
 
+pub const FORK_REPO_SLUG: &str = "Asteroid77/markverse";
+pub const FORK_TAG_PREFIX: &str = "ext-v";
+
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/markverse-app/markverse/releases?per_page=20";
-pub const GITHUB_RELEASES_ATOM: &str = "https://github.com/markverse-app/markverse/releases.atom";
-pub const GITHUB_RELEASES_WEB: &str = "https://github.com/markverse-app/markverse/releases";
+    "https://api.github.com/repos/Asteroid77/markverse/releases?per_page=20";
+pub const GITHUB_RELEASES_ATOM: &str = "https://github.com/Asteroid77/markverse/releases.atom";
+pub const GITHUB_RELEASES_WEB: &str = "https://github.com/Asteroid77/markverse/releases";
 const GITHUB_ORIGIN: &str = "https://github.com";
 
-pub const CNB_RELEASES_API: &str =
-    "https://cnb.cool/xddcode/markverse/-/releases?page=1&page_size=20";
-pub const CNB_RELEASES_WEB: &str = "https://cnb.cool/xddcode/markverse/-/releases";
-const CNB_ORIGIN: &str = "https://cnb.cool";
+// Fork builds do not publish a CNB mirror; keep legacy constants routed to the
+// Fork GitHub channel so persisted `update_source=cnb` configs never hit upstream.
+pub const CNB_RELEASES_API: &str = GITHUB_RELEASES_API;
+pub const CNB_RELEASES_WEB: &str = GITHUB_RELEASES_WEB;
 
-/// Current compiled package version (e.g. `"0.1.0"`).
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Current compiled Fork release tag (e.g. `"ext-v0.2.5.2"`), injected at build
+/// time via `MARKVERSE_FORK_TAG` and falling back to `"ext-v<CARGO_PKG_VERSION>"`.
+pub const CURRENT_VERSION: &str = match option_env!("MARKVERSE_FORK_TAG") {
+    Some(tag) if !tag.is_empty() => tag,
+    _ => concat!("ext-v", env!("CARGO_PKG_VERSION")),
+};
 
-/// Update source channel selectable by the user in Settings.
+/// Update source channel persisted in preferences.
+///
+/// The `Cnb` variant is retained solely for backward-compatible preference
+/// deserialization; Fork builds always resolve updates through `effective()`
+/// (`Asteroid77/markverse` GitHub Releases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdateSource {
-    /// Official GitHub Releases.
+    /// Fork GitHub Releases (`github.com/Asteroid77/markverse`).
     #[default]
     GitHub,
-    /// CNB.cool China mirror (`cnb.cool/xddcode/markverse`).
+    /// Legacy upstream CNB mirror variant (routed to Fork GitHub at runtime).
     Cnb,
 }
 
@@ -57,25 +68,25 @@ impl UpdateSource {
         }
     }
 
+    /// Normalize legacy preference variants to the Fork's sole supported channel.
+    pub fn effective(self) -> Self {
+        let _ = self;
+        Self::GitHub
+    }
+
     pub fn releases_api_url(self) -> &'static str {
-        match self {
-            Self::GitHub => GITHUB_RELEASES_API,
-            Self::Cnb => CNB_RELEASES_API,
-        }
+        let _ = self;
+        GITHUB_RELEASES_API
     }
 
     pub fn releases_web_url(self) -> &'static str {
-        match self {
-            Self::GitHub => GITHUB_RELEASES_WEB,
-            Self::Cnb => CNB_RELEASES_WEB,
-        }
+        let _ = self;
+        GITHUB_RELEASES_WEB
     }
 
     pub fn host_label(self) -> &'static str {
-        match self {
-            Self::GitHub => "github.com/markverse-app/markverse",
-            Self::Cnb => "cnb.cool/xddcode/markverse",
-        }
+        let _ = self;
+        "github.com/Asteroid77/markverse"
     }
 }
 
@@ -111,14 +122,20 @@ impl ReleaseInfo {
         }
     }
 
-    /// SemVer parsed from `tag_name`.
+    /// Fork SemVer parsed strictly from an `ext-v*` `tag_name`.
     pub fn version(&self) -> Option<SemVer> {
-        SemVer::parse(&self.tag_name)
+        SemVer::parse_fork_tag(&self.tag_name)
     }
 
-    /// Best matching installer/archive asset for the current OS & architecture.
+    /// Best matching installer/archive asset for the current OS & architecture
+    /// (preferring the portable `.zip` when running a Windows portable copy).
     pub fn current_platform_asset(&self) -> Option<&ReleaseAsset> {
-        select_platform_asset(&self.assets, std::env::consts::OS, std::env::consts::ARCH)
+        select_platform_asset_for_install(
+            &self.assets,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            prefer_windows_portable_asset(),
+        )
     }
 
     /// Optional `SHA256SUMS.txt` asset for download integrity verification.
@@ -129,12 +146,14 @@ impl ReleaseInfo {
     }
 }
 
-/// Semantic version with SemVer 2.0 pre-release precedence (`0.1.0-beta.1 < 0.1.0`).
+/// Semantic version with optional 4th Fork revision segment and SemVer 2.0
+/// pre-release precedence (`ext-v0.2.5 < ext-v0.2.5.1 < ext-v0.2.5.2-rc.1 < ext-v0.2.5.2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    pub revision: u64,
     pub pre: Vec<PreIdent>,
 }
 
@@ -161,9 +180,21 @@ impl PartialOrd for PreIdent {
     }
 }
 
+fn strip_fork_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix(FORK_TAG_PREFIX)
+        .or_else(|| trimmed.strip_prefix("ext-V"))
+}
+
+fn is_prerelease_tag(tag_name: &str) -> bool {
+    strip_fork_prefix(tag_name)
+        .unwrap_or_else(|| tag_name.trim())
+        .contains('-')
+}
+
 impl SemVer {
-    pub fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().trim_start_matches(['v', 'V']);
+    fn parse_stripped(s: &str) -> Option<Self> {
         let without_build = s.split('+').next()?;
         let (core, pre_part) = match without_build.split_once('-') {
             Some((c, p)) => (c, Some(p)),
@@ -173,6 +204,10 @@ impl SemVer {
         let major = nums.next()?.parse::<u64>().ok()?;
         let minor = nums.next()?.parse::<u64>().ok()?;
         let patch = nums.next().unwrap_or("0").parse::<u64>().ok()?;
+        let revision = nums.next().unwrap_or("0").parse::<u64>().ok()?;
+        if nums.next().is_some() {
+            return None;
+        }
         let pre = match pre_part {
             Some(p) if !p.is_empty() => p
                 .split('.')
@@ -187,24 +222,43 @@ impl SemVer {
             major,
             minor,
             patch,
+            revision,
             pre,
         })
     }
 
+    /// Parse a version string accepting optional `ext-v` or `v` prefix.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let stripped =
+            strip_fork_prefix(trimmed).unwrap_or_else(|| trimmed.trim_start_matches(['v', 'V']));
+        Self::parse_stripped(stripped)
+    }
+
+    /// Strictly parse a Fork release tag (`ext-v<major>.<minor>[.<patch>[.<rev>]][-<pre>]`).
+    /// Returns `None` for upstream `v*` tags so upstream releases never match Fork updates.
+    pub fn parse_fork_tag(raw: &str) -> Option<Self> {
+        let stripped = strip_fork_prefix(raw)?;
+        Self::parse_stripped(stripped)
+    }
+
     pub fn current() -> Self {
-        Self::parse(CURRENT_VERSION).unwrap_or(Self {
-            major: 0,
-            minor: 1,
-            patch: 0,
-            pre: Vec::new(),
-        })
+        Self::parse_fork_tag(CURRENT_VERSION)
+            .or_else(|| Self::parse(CURRENT_VERSION))
+            .unwrap_or(Self {
+                major: 0,
+                minor: 1,
+                patch: 0,
+                revision: 0,
+                pre: Vec::new(),
+            })
     }
 }
 
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
+        (self.major, self.minor, self.patch, self.revision)
+            .cmp(&(other.major, other.minor, other.patch, other.revision))
             .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
                 (true, true) => Ordering::Equal,
                 // Stable release has higher precedence than any pre-release of the same core version.
@@ -255,7 +309,7 @@ pub fn parse_releases_json(source: UpdateSource, raw: &str) -> Result<Vec<Releas
             .unwrap_or("")
             .trim()
             .to_owned();
-        if tag_name.is_empty() {
+        if tag_name.is_empty() || SemVer::parse_fork_tag(&tag_name).is_none() {
             continue;
         }
         let name = item
@@ -275,22 +329,20 @@ pub fn parse_releases_json(source: UpdateSource, raw: &str) -> Result<Vec<Releas
             .get("prerelease")
             .or_else(|| item.get("is_prerelease"))
             .and_then(Value::as_bool)
-            .unwrap_or_else(|| tag_name.contains('-'));
+            .unwrap_or_else(|| is_prerelease_tag(&tag_name));
         let published_at = item
             .get("published_at")
             .or_else(|| item.get("created_at"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let _ = source;
         let html_url = item
             .get("html_url")
             .and_then(Value::as_str)
             .filter(|s| is_allowed_update_url(s))
             .map(str::to_owned)
-            .unwrap_or_else(|| match source {
-                UpdateSource::GitHub => format!("{GITHUB_RELEASES_WEB}/tag/{tag_name}"),
-                UpdateSource::Cnb => format!("{CNB_RELEASES_WEB}/tag/{tag_name}"),
-            });
+            .unwrap_or_else(|| format!("{GITHUB_RELEASES_WEB}/tag/{tag_name}"));
 
         let mut assets = Vec::new();
         if let Some(raw_assets) = item.get("assets").and_then(Value::as_array) {
@@ -313,13 +365,6 @@ pub fn parse_releases_json(source: UpdateSource, raw: &str) -> Result<Vec<Releas
                     .trim();
                 let download_url = if is_allowed_update_url(raw_url) {
                     raw_url.to_owned()
-                } else if raw_url.starts_with('/') && source == UpdateSource::Cnb {
-                    let candidate = format!("{CNB_ORIGIN}{raw_url}");
-                    if is_allowed_update_url(&candidate) {
-                        candidate
-                    } else {
-                        continue;
-                    }
                 } else {
                     continue;
                 };
@@ -371,15 +416,37 @@ pub fn select_platform_asset<'a>(
     os: &str,
     arch: &str,
 ) -> Option<&'a ReleaseAsset> {
+    select_platform_asset_for_install(assets, os, arch, false)
+}
+
+/// Pick the preferred installer or archive asset for `(os, arch)`, allowing
+/// Windows portable installations to prefer the in-place portable `.zip` over
+/// the Inno Setup `.exe` installer.
+pub fn select_platform_asset_for_install<'a>(
+    assets: &'a [ReleaseAsset],
+    os: &str,
+    arch: &str,
+    prefer_portable_windows: bool,
+) -> Option<&'a ReleaseAsset> {
     let find_suffix = |suffix: &str| {
         assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
     };
     match os {
-        "windows" => find_suffix("windows-x64-setup.exe")
-            .or_else(|| find_suffix("windows-x64.zip"))
-            .or_else(|| find_suffix(".exe")),
+        "windows" => {
+            if prefer_portable_windows {
+                find_suffix("windows-x64-portable.zip")
+                    .or_else(|| find_suffix("windows-x64.zip"))
+                    .or_else(|| find_suffix("windows-x64-setup.exe"))
+                    .or_else(|| find_suffix(".exe"))
+            } else {
+                find_suffix("windows-x64-setup.exe")
+                    .or_else(|| find_suffix("windows-x64-portable.zip"))
+                    .or_else(|| find_suffix("windows-x64.zip"))
+                    .or_else(|| find_suffix(".exe"))
+            }
+        }
         "macos" => {
             if arch == "aarch64" {
                 find_suffix("macos-arm64.zip")
@@ -402,6 +469,38 @@ pub fn select_platform_asset<'a>(
         },
         _ => None,
     }
+}
+
+fn prefer_windows_portable_asset() -> bool {
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    {
+        let Ok(cur_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(target_dir) = windows_inno_target_dir(&cur_exe) else {
+            return false;
+        };
+        is_windows_portable_dir(&target_dir) && is_dir_writable(&target_dir)
+    }
+    #[cfg(not(all(feature = "desktop", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Detect whether a Windows executable directory is a standalone portable copy
+/// rather than an Inno Setup installation (which always places `unins*.exe`
+/// beside `markverse.exe`).
+#[cfg(any(all(feature = "desktop", target_os = "windows"), test))]
+fn is_windows_portable_dir(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    !entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        lower.starts_with("unins") && lower.ends_with(".exe")
+    })
 }
 
 /// Lookup an expected SHA-256 hex digest for `filename` inside a `SHA256SUMS.txt` file.
@@ -432,9 +531,10 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Fetch release list from the selected update source (blocking — run on worker thread).
+/// Fetch release list from the Fork GitHub channel (blocking — run on worker thread).
 #[cfg(feature = "desktop")]
 pub fn fetch_releases_blocking(source: UpdateSource) -> Result<Vec<ReleaseInfo>, String> {
+    let source = source.effective();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(15)))
         .https_only(true)
@@ -442,14 +542,9 @@ pub fn fetch_releases_blocking(source: UpdateSource) -> Result<Vec<ReleaseInfo>,
         .build()
         .into();
 
-    let accept = match source {
-        UpdateSource::GitHub => "application/vnd.github+json",
-        UpdateSource::Cnb => "application/vnd.cnb.web+json",
-    };
-
     let mut resp = agent
         .get(source.releases_api_url())
-        .header("Accept", accept)
+        .header("Accept", "application/vnd.github+json")
         .header(
             "User-Agent",
             concat!("MarkVerse/", env!("CARGO_PKG_VERSION")),
@@ -466,7 +561,7 @@ pub fn fetch_releases_blocking(source: UpdateSource) -> Result<Vec<ReleaseInfo>,
         .map_err(|e| format!("Failed reading response: {e}"))?;
 
     if !(200..300).contains(&status) {
-        if source == UpdateSource::GitHub && matches!(status, 403 | 429) {
+        if matches!(status, 403 | 429) {
             return fetch_github_releases_atom_fallback(&agent);
         }
         return Err(format!("HTTP {status}"));
@@ -574,7 +669,7 @@ pub fn parse_github_releases_atom(xml: &str) -> Result<Vec<ReleaseInfo>, String>
             continue;
         };
         let tag_name = decode_xml_entities(tag_raw);
-        if tag_name.is_empty() {
+        if tag_name.is_empty() || SemVer::parse_fork_tag(&tag_name).is_none() {
             continue;
         }
 
@@ -599,7 +694,7 @@ pub fn parse_github_releases_atom(xml: &str) -> Result<Vec<ReleaseInfo>, String>
             format!("{GITHUB_RELEASES_WEB}/tag/{tag_name}")
         };
 
-        let prerelease = tag_name.contains('-');
+        let prerelease = is_prerelease_tag(&tag_name);
         out.push(ReleaseInfo {
             tag_name,
             name: title,
@@ -769,12 +864,10 @@ pub fn is_allowed_update_url(raw: &str) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     match host.as_str() {
-        "github.com" => path.starts_with("/markverse-app/markverse/"),
-        "api.github.com" => path.starts_with("/repos/markverse-app/markverse/"),
-        "cnb.cool" => path.starts_with("/xddcode/markverse/"),
+        "github.com" => path.starts_with("/Asteroid77/markverse/"),
+        "api.github.com" => path.starts_with("/repos/Asteroid77/markverse/"),
         "githubusercontent.com" => true,
         h if h.ends_with(".githubusercontent.com") => true,
-        h if h.ends_with(".cnb.cool") => true,
         _ => false,
     }
 }
@@ -1384,7 +1477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_ordering_handles_prereleases() {
+    fn semver_ordering_handles_four_segment_fork_tags_and_prereleases() {
         let b1 = SemVer::parse("v0.1.0-beta.1").unwrap();
         let b2 = SemVer::parse("v0.1.0-beta.2").unwrap();
         let rc1 = SemVer::parse("v0.1.0-rc.1").unwrap();
@@ -1394,81 +1487,129 @@ mod tests {
         assert!(b2 < rc1);
         assert!(rc1 < stable);
         assert!(stable < next);
+
+        let f0 = SemVer::parse_fork_tag("ext-v0.2.5").unwrap();
+        let f1 = SemVer::parse_fork_tag("ext-v0.2.5.1").unwrap();
+        let f2_rc = SemVer::parse_fork_tag("ext-v0.2.5.2-rc.1").unwrap();
+        let f2 = SemVer::parse_fork_tag("ext-v0.2.5.2").unwrap();
+        let f_next = SemVer::parse_fork_tag("ext-v0.2.6").unwrap();
+        assert!(f0 < f1);
+        assert!(f1 < f2_rc);
+        assert!(f2_rc < f2);
+        assert!(f2 < f_next);
+
+        // Upstream tags without `ext-v` prefix and malformed >4-segment tags must not parse as Fork tags.
+        assert!(SemVer::parse_fork_tag("v0.2.6").is_none());
+        assert!(SemVer::parse_fork_tag("0.2.6").is_none());
+        assert!(SemVer::parse_fork_tag("ext-v0.2.5.1.2").is_none());
+        assert!(SemVer::parse_fork_tag("ext-vfoo").is_none());
+        assert!(
+            SemVer::parse_fork_tag(CURRENT_VERSION).is_some(),
+            "CURRENT_VERSION ({CURRENT_VERSION}) must be a valid ext-v Fork tag"
+        );
     }
 
     #[test]
-    fn parses_github_and_cnb_release_payloads() {
+    fn parses_fork_github_releases_and_ignores_upstream_tags() {
         let gh = r###"[
             {
-                "tag_name": "v0.2.0-beta.1",
-                "name": "MarkVerse v0.2.0-beta.1",
-                "body": "## Highlights\n- 2D LaTeX math",
+                "tag_name": "v9.9.9",
+                "name": "Upstream MarkVerse v9.9.9",
+                "body": "Must be ignored so upstream never overwrites Fork",
+                "prerelease": false,
+                "draft": false,
+                "published_at": "2026-12-30T10:00:00Z",
+                "html_url": "https://github.com/Asteroid77/markverse/releases/tag/v9.9.9",
+                "assets": []
+            },
+            {
+                "tag_name": "ext-v0.2.5.2-beta.1",
+                "name": "MarkVerse Fork ext-v0.2.5.2-beta.1",
+                "body": "## Highlights\n- Fork auto-updater",
                 "prerelease": true,
                 "draft": false,
-                "published_at": "2026-12-07T10:00:00Z",
-                "html_url": "https://github.com/markverse-app/markverse/releases/tag/v0.2.0-beta.1",
+                "published_at": "2026-12-30T10:00:00Z",
+                "html_url": "https://github.com/Asteroid77/markverse/releases/tag/ext-v0.2.5.2-beta.1",
                 "assets": [
                     {
-                        "name": "MarkVerse-v0.2.0-beta.1-windows-x64-setup.exe",
-                        "browser_download_url": "https://github.com/markverse-app/markverse/releases/download/v0.2.0-beta.1/MarkVerse-v0.2.0-beta.1-windows-x64-setup.exe",
+                        "name": "MarkVerse-ext-v0.2.5.2-beta.1-windows-x64-setup.exe",
+                        "browser_download_url": "https://github.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2-beta.1/MarkVerse-ext-v0.2.5.2-beta.1-windows-x64-setup.exe",
                         "size": 12345678
                     },
                     {
+                        "name": "MarkVerse-ext-v0.2.5.2-beta.1-windows-x64-portable.zip",
+                        "browser_download_url": "https://github.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2-beta.1/MarkVerse-ext-v0.2.5.2-beta.1-windows-x64-portable.zip",
+                        "size": 13456789
+                    },
+                    {
                         "name": "SHA256SUMS.txt",
-                        "browser_download_url": "https://github.com/markverse-app/markverse/releases/download/v0.2.0-beta.1/SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2-beta.1/SHA256SUMS.txt",
                         "size": 256
                     }
                 ]
             },
             {
-                "tag_name": "v0.3.0",
+                "tag_name": "ext-v0.2.5.1",
+                "name": "MarkVerse Fork ext-v0.2.5.1",
+                "body": "Stable fork build",
+                "draft": false,
+                "published_at": "2026-12-30T08:00:00Z",
+                "html_url": "https://github.com/Asteroid77/markverse/releases/tag/ext-v0.2.5.1",
+                "assets": []
+            },
+            {
+                "tag_name": "ext-v0.3.0",
                 "draft": true,
                 "assets": []
             }
         ]"###;
         let parsed = parse_releases_json(UpdateSource::GitHub, gh).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].short_date(), "2026-12-07");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].tag_name, "ext-v0.2.5.2-beta.1");
+        assert_eq!(parsed[0].short_date(), "2026-12-30");
         assert!(parsed[0].prerelease);
-        let win = select_platform_asset(&parsed[0].assets, "windows", "x86_64").unwrap();
-        assert!(win.name.ends_with("-setup.exe"));
+        assert_eq!(parsed[1].tag_name, "ext-v0.2.5.1");
+        assert!(
+            !parsed[1].prerelease,
+            "hyphen in ext-v prefix must not mark stable Fork releases as prerelease"
+        );
 
-        let cnb = r###"{
-            "releases": [
-                {
-                    "tag_ref": "refs/tags/v0.2.0",
-                    "title": "MarkVerse v0.2.0",
-                    "body": "CNB release notes",
-                    "is_prerelease": false,
-                    "is_draft": false,
-                    "published_at": "2026-12-08T08:00:00Z",
-                    "assets": [
-                        {
-                            "name": "MarkVerse-v0.2.0-macos-arm64.dmg",
-                            "path": "/xddcode/markverse/-/releases/download/v0.2.0/MarkVerse-v0.2.0-macos-arm64.dmg",
-                            "size_in_byte": 9876543
-                        }
-                    ]
-                }
-            ]
-        }"###;
-        let parsed_cnb = parse_releases_json(UpdateSource::Cnb, cnb).unwrap();
-        assert_eq!(parsed_cnb.len(), 1);
+        let win_setup = select_platform_asset(&parsed[0].assets, "windows", "x86_64").unwrap();
+        assert!(win_setup.name.ends_with("-setup.exe"));
+        let win_portable =
+            select_platform_asset_for_install(&parsed[0].assets, "windows", "x86_64", true)
+                .unwrap();
+        assert!(win_portable.name.ends_with("-portable.zip"));
+
+        // Legacy Cnb preference routes to Fork GitHub endpoints and rejects upstream URLs.
+        assert_eq!(UpdateSource::Cnb.effective(), UpdateSource::GitHub);
+        assert_eq!(UpdateSource::Cnb.releases_api_url(), GITHUB_RELEASES_API);
+        assert_eq!(UpdateSource::Cnb.releases_web_url(), GITHUB_RELEASES_WEB);
         assert_eq!(
-            parsed_cnb[0].assets[0].download_url,
-            "https://cnb.cool/xddcode/markverse/-/releases/download/v0.2.0/MarkVerse-v0.2.0-macos-arm64.dmg"
+            UpdateSource::Cnb.host_label(),
+            "github.com/Asteroid77/markverse"
+        );
+
+        let current = SemVer::parse_fork_tag("ext-v0.2.5").unwrap();
+        assert_eq!(
+            find_latest_update(&parsed, &current, false)
+                .unwrap()
+                .tag_name,
+            "ext-v0.2.5.1"
         );
         assert_eq!(
-            parsed_cnb[0].html_url,
-            "https://cnb.cool/xddcode/markverse/-/releases/tag/v0.2.0"
+            find_latest_update(&parsed, &current, true)
+                .unwrap()
+                .tag_name,
+            "ext-v0.2.5.2-beta.1"
         );
     }
 
     #[test]
     fn sha256sums_lookup_matches_case_insensitively() {
-        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  MarkVerse-v0.1.0-windows-x64-setup.exe\n";
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  MarkVerse-ext-v0.2.5.2-windows-x64-setup.exe\n";
         assert_eq!(
-            lookup_sha256sum(sums, "markverse-v0.1.0-windows-x64-setup.exe").as_deref(),
+            lookup_sha256sum(sums, "markverse-ext-v0.2.5.2-windows-x64-setup.exe").as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
     }
@@ -1478,44 +1619,72 @@ mod tests {
         let xml = r###"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <entry>
-    <id>tag:github.com,2008:Repository/1454989855/v0.2.0-beta.1</id>
-    <updated>2026-12-07T11:01:29Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/markverse-app/markverse/releases/tag/v0.2.0-beta.1"/>
-    <title>MarkVerse v0.2.0-beta.1</title>
-    <content type="html">&lt;p&gt;Highlights&lt;/p&gt;&lt;ul&gt;&lt;li&gt;Dual-source updater&lt;/li&gt;&lt;/ul&gt;</content>
+    <id>tag:github.com,2008:Repository/1514776216/v0.2.6</id>
+    <updated>2026-12-30T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Asteroid77/markverse/releases/tag/v0.2.6"/>
+    <title>Upstream v0.2.6</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1514776216/ext-v0.2.5.2</id>
+    <updated>2026-12-30T11:01:29Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Asteroid77/markverse/releases/tag/ext-v0.2.5.2"/>
+    <title>MarkVerse Fork ext-v0.2.5.2</title>
+    <content type="html">&lt;p&gt;Highlights&lt;/p&gt;&lt;ul&gt;&lt;li&gt;Fork updater&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1514776216/ext-v0.2.5.3-rc.1</id>
+    <updated>2026-12-30T11:30:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Asteroid77/markverse/releases/tag/ext-v0.2.5.3-rc.1"/>
+    <title>MarkVerse Fork ext-v0.2.5.3-rc.1</title>
   </entry>
 </feed>"###;
         let parsed = parse_github_releases_atom(xml).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].tag_name, "v0.2.0-beta.1");
-        assert_eq!(parsed[0].name, "MarkVerse v0.2.0-beta.1");
-        assert!(parsed[0].prerelease);
-        assert_eq!(parsed[0].short_date(), "2026-12-07");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].tag_name, "ext-v0.2.5.2");
+        assert_eq!(parsed[0].name, "MarkVerse Fork ext-v0.2.5.2");
+        assert!(
+            !parsed[0].prerelease,
+            "stable ext-v0.2.5.2 Atom entry must not be flagged as prerelease"
+        );
+        assert_eq!(parsed[0].short_date(), "2026-12-30");
         assert!(parsed[0].body.contains("Highlights"));
-        assert!(parsed[0].body.contains("- Dual-source updater"));
+        assert!(parsed[0].body.contains("- Fork updater"));
+        assert_eq!(parsed[1].tag_name, "ext-v0.2.5.3-rc.1");
+        assert!(parsed[1].prerelease);
 
-        let html = r###"<a href="/markverse-app/markverse/releases/download/v0.2.0-beta.1/MarkVerse-v0.2.0-beta.1-windows-x64-setup.exe">setup</a>
-        <a href="/markverse-app/markverse/releases/download/v0.2.0-beta.1/SHA256SUMS.txt">sums</a>
-        <a href="/markverse-app/markverse/archive/refs/tags/v0.2.0-beta.1.zip">src</a>"###;
+        let html = r###"<a href="/Asteroid77/markverse/releases/download/ext-v0.2.5.2/MarkVerse-ext-v0.2.5.2-windows-x64-setup.exe">setup</a>
+        <a href="/Asteroid77/markverse/releases/download/ext-v0.2.5.2/SHA256SUMS.txt">sums</a>
+        <a href="/markverse-app/markverse/releases/download/v0.2.6/MarkVerse-v0.2.6-windows-x64-setup.exe">upstream</a>
+        <a href="/Asteroid77/markverse/archive/refs/tags/ext-v0.2.5.2.zip">src</a>"###;
         let assets = parse_github_expanded_assets(html);
         assert_eq!(assets.len(), 2);
         assert_eq!(
             assets[0].download_url,
-            "https://github.com/markverse-app/markverse/releases/download/v0.2.0-beta.1/MarkVerse-v0.2.0-beta.1-windows-x64-setup.exe"
+            "https://github.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2/MarkVerse-ext-v0.2.5.2-windows-x64-setup.exe"
         );
         assert_eq!(assets[1].name, "SHA256SUMS.txt");
     }
 
     #[test]
-    fn update_url_allowlist_and_tag_sanitization_block_untrusted_inputs() {
+    fn update_url_allowlist_and_tag_sanitization_block_untrusted_and_upstream_inputs() {
         assert!(is_allowed_update_url(
-            "https://github.com/markverse-app/markverse/releases/download/v0.1.0/app.exe"
+            "https://github.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2/app.exe"
+        ));
+        assert!(is_allowed_update_url(
+            "https://api.github.com/repos/Asteroid77/markverse/releases?per_page=20"
         ));
         assert!(is_allowed_update_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         ));
-        assert!(is_allowed_update_url(
-            "https://cnb.cool/xddcode/markverse/-/releases/download/v0.1.0/app.exe"
+        // Upstream repositories must be rejected so Fork installs can never be overwritten.
+        assert!(!is_allowed_update_url(
+            "https://github.com/markverse-app/markverse/releases/download/v0.2.6/app.exe"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://api.github.com/repos/markverse-app/markverse/releases"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://cnb.cool/xddcode/markverse/-/releases/download/v0.2.6/app.exe"
         ));
         assert!(!is_allowed_update_url("http://github.com/a/b"));
         assert!(!is_allowed_update_url("https://evil.example.com/app.exe"));
@@ -1524,18 +1693,15 @@ mod tests {
         ));
         assert!(!is_allowed_update_url("https://notgithub.com/app.exe"));
         assert!(!is_allowed_update_url(
-            "https://github.com/other/repo/releases/download/v0.1.0/app.exe"
+            "https://github.com/other/repo/releases/download/ext-v0.2.5.2/app.exe"
         ));
         assert!(!is_allowed_update_url(
-            "https://cnb.cool/other/repo/-/releases/download/v0.1.0/app.exe"
-        ));
-        assert!(!is_allowed_update_url(
-            "https://github.com\\@evil.example.com/markverse-app/markverse/releases/download/v0.1.0/app.exe"
+            "https://github.com\\@evil.example.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2/app.exe"
         ));
 
         assert_eq!(
-            sanitize_tag_for_dir("v0.1.0-beta.2").unwrap(),
-            "v0.1.0-beta.2"
+            sanitize_tag_for_dir("ext-v0.2.5.2-beta.1").unwrap(),
+            "ext-v0.2.5.2-beta.1"
         );
         assert!(sanitize_tag_for_dir("").is_err());
         assert!(sanitize_tag_for_dir(".").is_err());
@@ -1548,13 +1714,13 @@ mod tests {
         let make = |name: &str| ReleaseAsset {
             name: name.to_owned(),
             download_url: format!(
-                "https://github.com/markverse-app/markverse/releases/download/v0.2.0/{name}"
+                "https://github.com/Asteroid77/markverse/releases/download/ext-v0.2.5.2/{name}"
             ),
             size: 100,
         };
         let arm_only = vec![
-            make("MarkVerse-v0.2.0-macos-arm64.zip"),
-            make("MarkVerse-v0.2.0-linux-x64.tar.gz"),
+            make("MarkVerse-ext-v0.2.5.2-macos-arm64.zip"),
+            make("MarkVerse-ext-v0.2.5.2-linux-x64.tar.gz"),
         ];
         // Intel macOS must never fall back to arm64; Windows must never pick macOS zip;
         // Linux aarch64 must never pick linux-x64.
@@ -1565,51 +1731,78 @@ mod tests {
             select_platform_asset(&arm_only, "linux", "x86_64")
                 .unwrap()
                 .name,
-            "MarkVerse-v0.2.0-linux-x64.tar.gz"
+            "MarkVerse-ext-v0.2.5.2-linux-x64.tar.gz"
         );
 
-        let linux_arm = vec![make("MarkVerse-v0.2.0-linux-arm64.tar.gz")];
+        let portable_only = vec![make("MarkVerse-ext-v0.2.5.2-windows-x64-portable.zip")];
+        assert_eq!(
+            select_platform_asset(&portable_only, "windows", "x86_64")
+                .unwrap()
+                .name,
+            "MarkVerse-ext-v0.2.5.2-windows-x64-portable.zip"
+        );
+
+        let linux_arm = vec![make("MarkVerse-ext-v0.2.5.2-linux-arm64.tar.gz")];
         assert_eq!(
             select_platform_asset(&linux_arm, "linux", "aarch64")
                 .unwrap()
                 .name,
-            "MarkVerse-v0.2.0-linux-arm64.tar.gz"
+            "MarkVerse-ext-v0.2.5.2-linux-arm64.tar.gz"
         );
 
         let cjk_date = ReleaseInfo {
-            tag_name: "v0.2.0".into(),
-            name: "v0.2.0".into(),
+            tag_name: "ext-v0.2.5.2".into(),
+            name: "ext-v0.2.5.2".into(),
             body: String::new(),
             prerelease: false,
-            published_at: "2026年12月08日额外".into(),
+            published_at: "2026年12月30日额外".into(),
             html_url: String::new(),
             assets: Vec::new(),
         };
-        assert_eq!(cjk_date.short_date(), "2026年12月08");
+        assert_eq!(cjk_date.short_date(), "2026年12月30");
 
         let untrusted_atom = r###"<feed><entry>
-            <id>tag:github.com,2008:Repository/1/v0.2.0</id>
-            <updated>2026-12-08T00:00:00Z</updated>
-            <link rel="alternate" href="https://evil.example.com/releases/tag/v0.2.0"/>
-            <title>v0.2.0</title>
+            <id>tag:github.com,2008:Repository/1/ext-v0.2.5.2</id>
+            <updated>2026-12-30T00:00:00Z</updated>
+            <link rel="alternate" href="https://evil.example.com/releases/tag/ext-v0.2.5.2"/>
+            <title>ext-v0.2.5.2</title>
         </entry></feed>"###;
         let parsed = parse_github_releases_atom(untrusted_atom).unwrap();
         assert_eq!(
             parsed[0].html_url,
-            "https://github.com/markverse-app/markverse/releases/tag/v0.2.0"
+            "https://github.com/Asteroid77/markverse/releases/tag/ext-v0.2.5.2"
         );
 
-        let evil_cnb = r###"{
-            "releases": [{
-                "tag_ref": "refs/tags/v0.2.0",
-                "assets": [
-                    { "name": "evil1.dmg", "path": "//evil.example.com/app.dmg" },
-                    { "name": "evil2.dmg", "path": "/other/repo/-/releases/download/v0.2.0/app.dmg" }
-                ]
-            }]
-        }"###;
-        let parsed_cnb = parse_releases_json(UpdateSource::Cnb, evil_cnb).unwrap();
-        assert!(parsed_cnb[0].assets.is_empty());
+        let evil_assets = r###"[{
+            "tag_name": "ext-v0.2.5.2",
+            "assets": [
+                { "name": "evil1.exe", "browser_download_url": "https://evil.example.com/app.exe" },
+                { "name": "upstream.exe", "browser_download_url": "https://github.com/markverse-app/markverse/releases/download/v0.2.6/app.exe" }
+            ]
+        }]"###;
+        let parsed_evil = parse_releases_json(UpdateSource::GitHub, evil_assets).unwrap();
+        assert!(parsed_evil[0].assets.is_empty());
+    }
+
+    #[test]
+    fn windows_portable_dir_detection_distinguishes_inno_installs() {
+        let base = std::env::temp_dir().join(format!(
+            "markverse-updater-portable-test-{}",
+            std::process::id()
+        ));
+        let portable = base.join("portable");
+        let installed = base.join("installed");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&portable).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(portable.join("markverse.exe"), b"").unwrap();
+        std::fs::write(installed.join("markverse.exe"), b"").unwrap();
+        std::fs::write(installed.join("unins000.exe"), b"").unwrap();
+
+        assert!(is_windows_portable_dir(&portable));
+        assert!(!is_windows_portable_dir(&installed));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

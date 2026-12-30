@@ -19,7 +19,7 @@ use crate::preferences::{
     ImageStorageMode, LineEndingPref, LocalImageLayout, ProseFont, S3PresetId, StartupBehavior,
     UiLanguage,
 };
-use crate::updater::{CURRENT_VERSION, SemVer, UpdateSource, find_latest_update, format_bytes};
+use crate::updater::{CURRENT_VERSION, SemVer, find_latest_update, format_bytes};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
@@ -3494,8 +3494,8 @@ impl Workbench {
                 );
             }
             _ => {
-                // ── Tab 7: 软件更新（更新源切换、下载校验与版本更新日志）────────
-                let source = self.prefs.update_source;
+                // ── Tab 7: 软件更新（Fork GitHub 通道、下载校验与版本更新日志）──
+                let source = self.prefs.update_source.effective();
                 let current_ver = SemVer::current();
                 let latest_update = find_latest_update(
                     &self.update.releases,
@@ -3658,7 +3658,7 @@ impl Workbench {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(fp.ink))
-                                        .child(format!("MarkVerse v{CURRENT_VERSION}")),
+                                        .child(format!("MarkVerse {CURRENT_VERSION}")),
                                 )
                                 .child(status_note),
                         )
@@ -3739,6 +3739,7 @@ impl Workbench {
                 }
 
                 // ── Update Source & Channel ─────────────────────────────────
+                let web_url = source.releases_web_url();
                 let config_group = setting_group(
                     "set-grp-update-config",
                     Some(t.set_sec_update_config.into()),
@@ -3762,18 +3763,13 @@ impl Workbench {
                     t.upd_source_label,
                     t.upd_source_desc,
                     fp,
-                    UiSegmented::render(
-                        "update-source",
-                        &[
-                            (t.upd_source_github, UpdateSource::GitHub),
-                            (t.upd_source_cnb, UpdateSource::Cnb),
-                        ],
-                        source,
-                        fp,
-                        |s: &mut Self, src, _, c| s.set_update_source(src, c),
-                        window,
-                        cx,
-                    ),
+                    UiButton::new("upd-fork-source-link", source.host_label(), fp)
+                        .scale(ButtonScale::Sm)
+                        .tone(ButtonTone::Ghost)
+                        .icon("link")
+                        .on_click(cx.listener(move |_, _, _, c| {
+                            c.open_url(web_url);
+                        })),
                 ))
                 .child(
                     setting_row(
@@ -3791,8 +3787,7 @@ impl Workbench {
                     .border_b_0(),
                 );
 
-                // ── Release Changelog List (follows selected UpdateSource) ──
-                let web_url = source.releases_web_url();
+                // ── Release Changelog List (tracks Fork GitHub Releases) ────
                 let changelog_header = div()
                     .w_full()
                     .pt(px(14.))
@@ -3808,34 +3803,15 @@ impl Workbench {
                             .child(t.set_sec_changelog),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                UiButton::new(
-                                    "upd-open-website-changelog",
-                                    t.upd_view_on_website,
-                                    fp,
-                                )
+                        div().flex().items_center().gap(px(4.)).child(
+                            UiButton::new("upd-open-releases-web", t.upd_open_release_page, fp)
                                 .scale(ButtonScale::Sm)
                                 .tone(ButtonTone::Ghost)
                                 .icon("link")
-                                .on_click(cx.listener(
-                                    |_, _, _, c| {
-                                        c.open_url("https://markverse.cc/changelog");
-                                    },
-                                )),
-                            )
-                            .child(
-                                UiButton::new("upd-open-releases-web", t.upd_open_release_page, fp)
-                                    .scale(ButtonScale::Sm)
-                                    .tone(ButtonTone::Ghost)
-                                    .icon("link")
-                                    .on_click(cx.listener(move |_, _, _, c| {
-                                        c.open_url(web_url);
-                                    })),
-                            ),
+                                .on_click(cx.listener(move |_, _, _, c| {
+                                    c.open_url(web_url);
+                                })),
+                        ),
                     );
 
                 let mut changelog_group = setting_group("set-grp-update-changelog", None);
@@ -4791,24 +4767,18 @@ impl Workbench {
                 UiInlineNotice::new("uc-error-notice", FeedbackTone::Error, msg.clone(), fp)
             });
 
-        // Footer: left = source switcher, right = open release page + cancel + primary action
-        let source_seg = UiSegmented::render(
-            "uc-source-seg",
-            &[
-                (t.upd_source_github, crate::updater::UpdateSource::GitHub),
-                (t.upd_source_cnb, crate::updater::UpdateSource::Cnb),
-            ],
-            self.prefs.update_source,
-            fp,
-            |s: &mut Self, src, _, c| s.set_update_source(src, c),
-            window,
-            cx,
-        );
+        // Footer: left = Fork GitHub channel label, right = open release page + cancel + primary action
+        let effective_source = self.prefs.update_source.effective();
+        let source_label = div()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(fp.ink))
+            .child(effective_source.host_label());
 
         let release_page_url = primary_release
             .as_ref()
             .map(|r| r.html_url.clone())
-            .unwrap_or_else(|| self.prefs.update_source.releases_web_url().to_owned());
+            .unwrap_or_else(|| effective_source.releases_web_url().to_owned());
 
         let ready_banner = match &self.update.download {
             UpdateDownloadState::Ready { tag, .. } => {
@@ -4886,13 +4856,13 @@ impl Workbench {
 
         let summary_text = if let Some(ref rel) = primary_release {
             format!(
-                "MarkVerse {}  ·  {} v{}",
+                "MarkVerse {}  ·  {} {}",
                 rel.tag_name,
                 t.upd_current_version,
                 crate::updater::CURRENT_VERSION
             )
         } else {
-            format!("MarkVerse v{}", crate::updater::CURRENT_VERSION)
+            format!("MarkVerse {}", crate::updater::CURRENT_VERSION)
         };
 
         let modal = div()
@@ -5012,7 +4982,7 @@ impl Workbench {
                                     .text_color(rgb(fp.muted))
                                     .child(t.upd_source_label),
                             )
-                            .child(source_seg),
+                            .child(source_label),
                     )
                     .child(
                         div()
