@@ -3,7 +3,7 @@
 
 use crate::fs_guard;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
@@ -286,6 +286,94 @@ pub fn workspace_glossary_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".markverse").join("glossary.md")
 }
 
+/// Collect candidate `.markverse/glossary.md` paths in lookup priority order
+/// (closest document directory upward to `workspace_root`), mirroring
+/// `chart_store::candidate_charts_dirs`.
+///
+/// - When `doc_path` lives inside `workspace_root`, walks upward from `doc_parent`
+///   to `workspace_root` (up to 8 levels) so subfolder glossaries take precedence
+///   while inheriting parent workspace terms.
+/// - When `doc_path` is standalone or outside `workspace_root` (e.g. opened directly
+///   from the OS file manager while an unrelated sidebar folder is open), resolves
+///   strictly to `<doc_parent>/.markverse/glossary.md` so it neither misses its own
+///   glossary nor leaks terms from an unrelated workspace.
+/// - When `doc_path` is `None` (unsaved scratch tab), falls back to
+///   `<workspace_root>/.markverse/glossary.md`.
+pub fn candidate_glossary_paths(
+    doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    };
+
+    let doc_in_ws = match (doc_path, workspace_root) {
+        (Some(doc), Some(ws)) => doc.strip_prefix(ws).is_ok(),
+        _ => false,
+    };
+
+    if let Some(doc) = doc_path {
+        let initial = doc
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut cur = Some(initial);
+        for _ in 0..8 {
+            let Some(p) = cur else { break };
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            push_unique(workspace_glossary_path(p));
+            if !doc_in_ws {
+                break;
+            }
+            if let Some(ws) = workspace_root
+                && p == ws
+            {
+                break;
+            }
+            cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+        }
+    }
+    if let Some(ws) = workspace_root
+        && (doc_path.is_none() || doc_in_ws)
+    {
+        push_unique(workspace_glossary_path(ws));
+    }
+    paths
+}
+
+/// Resolve the target `.markverse/glossary.md` path for creating/updating a
+/// `TermScope::Workspace` term for the active document.
+///
+/// - Inside `workspace_root`: prefers the nearest existing glossary file along
+///   `doc_parent..=workspace_root` (so editing a subfolder glossary updates it
+///   in-place), otherwise targets `<workspace_root>/.markverse/glossary.md`.
+/// - Standalone / outside `workspace_root`: targets `<doc_parent>/.markverse/glossary.md`.
+/// - Unsaved document (`doc_path = None`): targets `<workspace_root>/.markverse/glossary.md`.
+pub fn glossary_path_for_doc(
+    doc_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let candidates = candidate_glossary_paths(doc_path, workspace_root);
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(existing) = candidates.iter().find(|p| p.is_file()) {
+        return Some(existing.clone());
+    }
+    if let (Some(doc), Some(ws)) = (doc_path, workspace_root)
+        && doc.strip_prefix(ws).is_ok()
+    {
+        return Some(workspace_glossary_path(ws));
+    }
+    candidates.into_iter().next()
+}
+
 /// Load a glossary Markdown file safely with symlink and size guards.
 pub fn load_glossary_file(path: &Path, scope: TermScope) -> Vec<TermEntry> {
     if fs_guard::reject_managed_symlinks(path).is_err() {
@@ -301,6 +389,15 @@ pub fn load_glossary_file(path: &Path, scope: TermScope) -> Vec<TermEntry> {
         return Vec::new();
     };
     parse_glossary_markdown(&text, scope)
+}
+
+/// Load and concatenate glossary entries across candidate paths in priority order.
+pub fn load_glossary_files(paths: &[PathBuf], scope: TermScope) -> Vec<TermEntry> {
+    let mut out = Vec::new();
+    for path in paths {
+        out.extend(load_glossary_file(path, scope));
+    }
+    out
 }
 
 fn is_valid_glossary_term(term: &str) -> bool {
@@ -1246,5 +1343,74 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].term, "ROE");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_glossary_paths_resolves_standalone_and_nested_docs_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "mv-ext-glossary-scope-{}-{}",
+            std::process::id(),
+            fs_guard::now_ms()
+        ));
+        let blog_ws = base.join("blog");
+        let docs_root = base.join("docs");
+        let finance_dir = docs_root.join("06_Finance");
+        let finance_doc = finance_dir.join("note.md");
+        fs::create_dir_all(&blog_ws).unwrap();
+        fs::create_dir_all(&finance_dir).unwrap();
+
+        // 1. Standalone / double-clicked file outside an unrelated open workspace folder:
+        //    must resolve ONLY to `<doc_parent>/.markverse/glossary.md`, never to `blog_ws`.
+        let standalone_paths = candidate_glossary_paths(Some(&finance_doc), Some(&blog_ws));
+        assert_eq!(
+            standalone_paths,
+            vec![workspace_glossary_path(&finance_dir)]
+        );
+        assert_eq!(
+            glossary_path_for_doc(Some(&finance_doc), Some(&blog_ws)),
+            Some(workspace_glossary_path(&finance_dir))
+        );
+
+        // 2. Document inside a subfolder of the open workspace folder:
+        //    checks subfolder first, then workspace root.
+        let nested_paths = candidate_glossary_paths(Some(&finance_doc), Some(&docs_root));
+        assert_eq!(
+            nested_paths,
+            vec![
+                workspace_glossary_path(&finance_dir),
+                workspace_glossary_path(&docs_root),
+            ]
+        );
+        // When neither file exists yet, new terms default to workspace root.
+        assert_eq!(
+            glossary_path_for_doc(Some(&finance_doc), Some(&docs_root)),
+            Some(workspace_glossary_path(&docs_root))
+        );
+        // Once a subfolder glossary exists, edits/saves update that nearest glossary in-place
+        // and subfolder definitions override parent workspace definitions.
+        save_term_to_file(&workspace_glossary_path(&docs_root), "PE", "Parent def").unwrap();
+        save_term_to_file(&workspace_glossary_path(&docs_root), "PB", "Book ratio").unwrap();
+        save_term_to_file(&workspace_glossary_path(&finance_dir), "PE", "Finance def").unwrap();
+        assert_eq!(
+            glossary_path_for_doc(Some(&finance_doc), Some(&docs_root)),
+            Some(workspace_glossary_path(&finance_dir))
+        );
+        let merged_entries = load_glossary_files(&nested_paths, TermScope::Workspace);
+        let idx = GlossaryIndex::build(Vec::new(), merged_entries, Vec::new());
+        assert_eq!(idx.lookup("PE").unwrap().definition, "Finance def");
+        assert_eq!(idx.lookup("PB").unwrap().definition, "Book ratio");
+
+        // 3. Unsaved scratch tab with open workspace uses workspace glossary.
+        assert_eq!(
+            candidate_glossary_paths(None, Some(&blog_ws)),
+            vec![workspace_glossary_path(&blog_ws)]
+        );
+        assert_eq!(
+            glossary_path_for_doc(None, Some(&blog_ws)),
+            Some(workspace_glossary_path(&blog_ws))
+        );
+        assert_eq!(glossary_path_for_doc(None, None), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

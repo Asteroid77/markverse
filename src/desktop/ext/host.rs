@@ -25,10 +25,10 @@ use markverse_ext_knowledge::{
         parse_drawer_href, read_drawer_content, rename_drawer, save_drawer_content,
     },
     glossary::{
-        GlossaryIndex, ResolvedTerm, TermEntry, TermScope, delete_term_from_file,
-        find_auto_term_ranges, format_term_href, load_glossary_file, parse_glossary_markdown,
-        parse_term_href, remove_term_from_markdown, save_term_to_file, upsert_term_in_markdown,
-        workspace_glossary_path,
+        GlossaryIndex, ResolvedTerm, TermEntry, TermScope, candidate_glossary_paths,
+        delete_term_from_file, find_auto_term_ranges, format_term_href, glossary_path_for_doc,
+        load_glossary_file, load_glossary_files, parse_glossary_markdown, parse_term_href,
+        remove_term_from_markdown, save_term_to_file, upsert_term_in_markdown,
     },
 };
 use std::{
@@ -121,7 +121,7 @@ pub(crate) struct ExtHost {
     glossary_version: u64,
     glossary_filter_cache: RefCell<(u64, String, Vec<usize>)>,
     cached_ws_terms: Vec<TermEntry>,
-    cached_ws_glossary_stamp: Option<(PathBuf, FileStamp)>,
+    cached_ws_glossary_stamp: Vec<(PathBuf, FileStamp)>,
     cached_global_terms: Vec<TermEntry>,
     cached_global_glossary_stamp: Option<(PathBuf, FileStamp)>,
     cached_doc_terms: Vec<TermEntry>,
@@ -258,7 +258,7 @@ impl ExtHost {
             glossary_version: 1,
             glossary_filter_cache: RefCell::new((0, String::new(), Vec::new())),
             cached_ws_terms: Vec::new(),
-            cached_ws_glossary_stamp: None,
+            cached_ws_glossary_stamp: Vec::new(),
             cached_global_terms: global_entries,
             cached_global_glossary_stamp: global_stamp,
             cached_doc_terms: Vec::new(),
@@ -778,37 +778,35 @@ impl Workbench {
         }
     }
 
-    /// Reload workspace & global glossary files from disk ONLY when their path or `(mtime, size)`
-    /// stamp actually changed.
+    /// Candidate `.markverse/glossary.md` files for the active document (nearest first).
+    pub(in crate::desktop) fn ext_workspace_glossary_paths(&self) -> Vec<PathBuf> {
+        let (doc_path, ws_root) = self.ext_active_doc_and_ws();
+        candidate_glossary_paths(doc_path.as_deref(), ws_root.as_deref())
+    }
+
+    /// Writable `.markverse/glossary.md` path for saving a `TermScope::Workspace` term.
+    pub(in crate::desktop) fn ext_writable_workspace_glossary_path(&self) -> Option<PathBuf> {
+        let (doc_path, ws_root) = self.ext_active_doc_and_ws();
+        glossary_path_for_doc(doc_path.as_deref(), ws_root.as_deref())
+    }
+
+    /// Reload workspace & global glossary files from disk ONLY when their paths or `(mtime, size)`
+    /// stamps actually changed.
     fn ext_reload_external_glossaries(&mut self) -> bool {
         let mut changed = false;
 
-        match self.folder.as_deref().map(workspace_glossary_path) {
-            Some(ws_path) => {
-                let stamp = stat_file_stamp(&ws_path);
-                let needs_read = self
-                    .ext_host
-                    .cached_ws_glossary_stamp
-                    .as_ref()
-                    .is_none_or(|(p, st)| *p != ws_path || *st != stamp);
-                if needs_read {
-                    let next_ws = load_glossary_file(&ws_path, TermScope::Workspace);
-                    if self.ext_host.cached_ws_terms != next_ws {
-                        self.ext_host.cached_ws_terms = next_ws;
-                        changed = true;
-                    }
-                    self.ext_host.cached_ws_glossary_stamp = Some((ws_path, stamp));
-                }
+        let ws_paths = self.ext_workspace_glossary_paths();
+        let next_ws_stamp: Vec<(PathBuf, FileStamp)> = ws_paths
+            .iter()
+            .map(|p| (p.clone(), stat_file_stamp(p)))
+            .collect();
+        if self.ext_host.cached_ws_glossary_stamp != next_ws_stamp {
+            let next_ws = load_glossary_files(&ws_paths, TermScope::Workspace);
+            if self.ext_host.cached_ws_terms != next_ws {
+                self.ext_host.cached_ws_terms = next_ws;
+                changed = true;
             }
-            None => {
-                if !self.ext_host.cached_ws_terms.is_empty()
-                    || self.ext_host.cached_ws_glossary_stamp.is_some()
-                {
-                    self.ext_host.cached_ws_terms.clear();
-                    self.ext_host.cached_ws_glossary_stamp = None;
-                    changed = true;
-                }
-            }
+            self.ext_host.cached_ws_glossary_stamp = next_ws_stamp;
         }
 
         match self.ext_host.global_glossary_path.clone() {
@@ -2311,6 +2309,7 @@ impl Workbench {
         self.ext_host.glossary_from_drawer = from_drawer;
         self.ext_host.glossary_modal_tab_id = self.active_tab().map(|t| t.id);
 
+        let has_ws_glossary = self.ext_writable_workspace_glossary_path().is_some();
         if let Some((term, def, scope)) = prefill_term {
             let resolved_def = def.or_else(|| {
                 self.ext_host
@@ -2320,7 +2319,7 @@ impl Workbench {
             });
             self.ext_host.glossary_editing_original = Some((term.clone(), scope));
             self.ext_host.glossary_target_scope =
-                if scope == TermScope::Workspace && self.folder.is_none() {
+                if scope == TermScope::Workspace && !has_ws_glossary {
                     TermScope::Document
                 } else {
                     scope
@@ -2333,7 +2332,7 @@ impl Workbench {
             });
         } else {
             self.ext_host.glossary_editing_original = None;
-            self.ext_host.glossary_target_scope = if self.folder.is_some() {
+            self.ext_host.glossary_target_scope = if has_ws_glossary {
                 TermScope::Workspace
             } else {
                 TermScope::Document
@@ -2465,10 +2464,16 @@ impl Workbench {
                 }
             }
             TermScope::Workspace => {
-                if let Some(ref ws) = self.folder {
-                    delete_term_from_file(&workspace_glossary_path(ws), term)
+                let paths = self.ext_workspace_glossary_paths();
+                if paths.is_empty() {
+                    Err("未打开工作区文件夹或已保存文档".to_owned())
                 } else {
-                    Err("未打开工作区文件夹".to_owned())
+                    for path in paths {
+                        if path.is_file() {
+                            delete_term_from_file(&path, term)?;
+                        }
+                    }
+                    Ok(())
                 }
             }
             TermScope::Global => {
@@ -2591,13 +2596,14 @@ impl Workbench {
                 }
             }
             TermScope::Workspace => {
-                let Some(ref ws) = self.folder else {
-                    self.ext_host.glossary_error =
-                        Some("当前未打开文件夹，请先打开工作区或改存到「本文档 / 全局库」".into());
+                let Some(path) = self.ext_writable_workspace_glossary_path() else {
+                    self.ext_host.glossary_error = Some(
+                        "当前未打开文件夹且文档尚未保存，请先保存或改存到「本文档 / 全局库」"
+                            .into(),
+                    );
                     cx.notify();
                     return;
                 };
-                let path = workspace_glossary_path(ws);
                 if let Err(err) = save_term_to_file(&path, &term, &definition) {
                     self.ext_host.glossary_error =
                         Some(format!("写入工作区术语库失败：{err}").into());

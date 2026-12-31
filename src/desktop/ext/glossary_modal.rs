@@ -26,7 +26,7 @@ pub(in crate::desktop) fn render_glossary_modal(
 
     let ui = f32::from(wb.prefs.ui_scale);
     let auto_on = wb.ext_host.config.auto_highlight_glossary;
-    let has_workspace = wb.folder.is_some();
+    let has_workspace = wb.ext_writable_workspace_glossary_path().is_some();
     let has_selection = wb.ext_host.glossary_apply_selection.is_some();
     let active_scope = wb.ext_host.glossary_target_scope;
     let raw_query = wb
